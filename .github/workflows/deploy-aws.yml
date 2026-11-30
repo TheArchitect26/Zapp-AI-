@@ -1,0 +1,44 @@
+name: Deploy to AWS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || vars.AWS_AUTO_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify AWS SSH secrets
+        run: |
+          if [ -z "${{ secrets.AWS_HOST }}" ] || [ -z "${{ secrets.AWS_SSH_KEY }}" ]; then
+            echo "Missing AWS_HOST or AWS_SSH_KEY GitHub Actions secrets."
+            echo "Add AWS_HOST, AWS_USER (default: ubuntu), and AWS_SSH_KEY in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Deploy over SSH to AWS Lightsail / EC2
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.AWS_HOST }}
+          username: ${{ secrets.AWS_USER || 'ubuntu' }}
+          key: ${{ secrets.AWS_SSH_KEY }}
+          script: |
+            set -e
+            cd "$HOME/zapp-ai"
+            git pull origin main
+            docker compose up -d --build
+            docker image prune -f
+            PORT_CHECK="$(grep -E '^HOST_PORT=' .env 2>/dev/null | cut -d= -f2 | tr -d '\r' || true)"
+            PORT_CHECK="${PORT_CHECK:-3000}"
+            for i in $(seq 1 12); do
+              if curl -fsS "http://127.0.0.1:${PORT_CHECK}/healthz" >/dev/null; then
+                echo "Zapp AI health check passed on port ${PORT_CHECK}."
+                exit 0
+              fi
+              sleep 5
+            done
+            echo "Health check failed after deploy." >&2
+            docker compose logs --tail=50
+            exit 1
