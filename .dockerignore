@@ -1,0 +1,14 @@
+node_modules
+dist
+dev-dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+data/
+*.log
+coverage/
+.DS_Store
+android/
+.github/

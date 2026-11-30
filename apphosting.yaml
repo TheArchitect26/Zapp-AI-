@@ -1,0 +1,30 @@
+# Firebase App Hosting configuration (Cloud Run managed runtime)
+runConfig:
+  cpu: 1
+  memoryMiB: 512
+  minInstances: 0
+  maxInstances: 4
+  concurrency: 80
+
+env:
+  - variable: NODE_ENV
+    value: production
+    availability:
+      - RUNTIME
+  - variable: APP_URL
+    value: https://zappops.co.za
+    availability:
+      - RUNTIME
+  # Bind sensitive runtime credentials in Google Cloud Secret Manager before deploying:
+  # - variable: SESSION_SECRET
+  #   secret: SESSION_SECRET
+  #   availability:
+  #     - RUNTIME
+  # - variable: GEMINI_API_KEY
+  #   secret: GEMINI_API_KEY
+  #   availability:
+  #     - RUNTIME
+  # - variable: DEEPSEEK_API_KEY
+  #   secret: DEEPSEEK_API_KEY
+  #   availability:
+  #     - RUNTIME

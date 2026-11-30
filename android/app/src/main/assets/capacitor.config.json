@@ -1,0 +1,21 @@
+{
+	"appId": "za.co.zappops.app",
+	"appName": "Zapp AI",
+	"webDir": "dist",
+	"server": {
+		"url": "https://zappops.co.za",
+		"cleartext": false,
+		"androidScheme": "https",
+		"allowNavigation": [
+			"zappops.co.za",
+			"*.zappops.co.za",
+			"checkout.paystack.com",
+			"*.paystack.com",
+			"standard.paystack.co"
+		]
+	},
+	"android": {
+		"allowMixedContent": false,
+		"backgroundColor": "#09090B"
+	}
+}

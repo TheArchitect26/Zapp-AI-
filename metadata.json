@@ -1,0 +1,6 @@
+{
+  "name": "Zapp AI",
+  "description": "Independent AI assistant platform by Musa Connect Yield (MCY) with multi-provider routing, web research, document intelligence, and South African knowledge.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

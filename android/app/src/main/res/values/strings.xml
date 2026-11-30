@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Zapp AI</string>
+    <string name="title_activity_main">Zapp AI</string>
+    <string name="package_name">za.co.zappops.app</string>
+    <string name="custom_url_scheme">za.co.zappops.app</string>
+</resources>

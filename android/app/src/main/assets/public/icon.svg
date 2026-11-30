@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="zappBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#09090B" />
+      <stop offset="100%" stop-color="#131624" />
+    </linearGradient>
+    <linearGradient id="zappMark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#zappBg)" />
+  <rect x="16" y="16" width="480" height="480" rx="100" fill="none" stroke="#27272A" stroke-width="6" />
+  <path
+    d="M148 156H364L214 356H364"
+    fill="none"
+    stroke="url(#zappMark)"
+    stroke-width="44"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="356" cy="156" r="20" fill="#60A5FA" />
+</svg>

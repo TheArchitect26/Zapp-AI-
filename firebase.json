@@ -1,0 +1,84 @@
+{
+  "firestore": {
+    "database": "ai-studio-zappai-640d5f47-4930-4a4c-a9de-b6796b537b88",
+    "rules": "firestore.rules"
+  },
+  "hosting": {
+    "public": "dist",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "headers": [
+      {
+        "source": "**/*.@(html|webmanifest)",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "source": "/sw.js",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "source": "/assets/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=31536000, immutable"
+          }
+        ]
+      }
+    ],
+    "rewrites": [
+      {
+        "source": "/api/**",
+        "run": {
+          "serviceId": "zapp-ai",
+          "region": "europe-west1"
+        }
+      },
+      {
+        "source": "/health",
+        "run": {
+          "serviceId": "zapp-ai",
+          "region": "europe-west1"
+        }
+      },
+      {
+        "source": "/healthz",
+        "run": {
+          "serviceId": "zapp-ai",
+          "region": "europe-west1"
+        }
+      },
+      {
+        "source": "/readyz",
+        "run": {
+          "serviceId": "zapp-ai",
+          "region": "europe-west1"
+        }
+      },
+      {
+        "source": "/_ah/health",
+        "run": {
+          "serviceId": "zapp-ai",
+          "region": "europe-west1"
+        }
+      },
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}
