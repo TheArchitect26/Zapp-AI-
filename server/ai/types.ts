@@ -1,4 +1,5 @@
-import type { Citation, PresetId, ProviderConfig, ProviderId } from '../types.ts';
+import type { Citation, KnowledgeMode, PresetId, ProviderConfig, ProviderId } from '../types.ts';
+export type { ProviderConfig, ProviderId };
 
 export interface ChatTurnInput {
   role: 'user' | 'assistant';
@@ -99,17 +100,48 @@ export interface NormalizedChatRequest {
   timeoutMs?: number;
 }
 
+export type ModalityType = 'text' | 'image' | 'pdf' | 'audio' | 'search' | 'streaming';
+
+export interface ProviderGenerateResult {
+  fullText: string;
+  citations: Citation[];
+  searchExecuted?: boolean;
+  promptTokens: number;
+  completionTokens: number;
+  latencyMs?: number;
+  providerId?: ProviderId;
+  model?: string;
+}
+
 export interface ProviderStreamResult {
   fullText: string;
   citations: Citation[];
+  searchExecuted?: boolean;
   promptTokens: number;
   completionTokens: number;
+}
+
+export interface ProviderHealthCheckResult {
+  providerId: ProviderId;
+  configured: boolean;
+  enabled: boolean;
+  reachable: boolean;
+  circuitState: CircuitState;
+  latencyMs?: number;
+  detail?: string;
 }
 
 export interface AIProviderAdapter {
   readonly id: ProviderId;
   readonly supportsStreaming: boolean;
   checkAvailability: (provider: ProviderConfig) => boolean;
+  supportsModality: (modality: ModalityType, modelId?: string) => boolean;
+  healthCheck: (provider: ProviderConfig) => Promise<ProviderHealthCheckResult>;
+  generate: (request: NormalizedChatRequest) => Promise<ProviderGenerateResult>;
+  generateStream: (
+    request: NormalizedChatRequest,
+    onChunk: (text: string) => void
+  ) => Promise<ProviderStreamResult>;
   streamChat: (
     request: NormalizedChatRequest,
     onChunk: (text: string) => void
@@ -121,6 +153,7 @@ export interface RoutingCandidate {
   provider: ProviderConfig;
   score: number;
   estimatedCostUsd: number;
+  isFreeEligible: boolean;
   reason: string;
 }
 
@@ -129,6 +162,7 @@ export interface StreamCallbacks {
     preset: string;
     saDomains: string[];
     searchActive: boolean;
+    knowledgeMode?: KnowledgeMode;
     provider?: string;
     model?: string;
   }) => void;
@@ -136,11 +170,15 @@ export interface StreamCallbacks {
   onDone: (result: {
     fullText: string;
     citations: Citation[];
+    searchExecuted: boolean;
+    knowledgeMode: KnowledgeMode;
     provider: ProviderId;
     model: string;
     promptTokens: number;
     completionTokens: number;
     latencyMs: number;
+    costUsd?: number;
+    costSource?: 'reported' | 'estimated';
   }) => void;
 }
 

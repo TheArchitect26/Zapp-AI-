@@ -428,6 +428,7 @@ export function reserveCreditsAtomic(params: {
   balanceBefore: number;
   balanceAfter: number;
 } {
+  ensureUserWalletAndSubscription(params.userId);
   processMonthlyRenewalIfDue(params.userId);
   const needed = Math.max(1, Math.round(params.estimatedCredits));
 
@@ -441,8 +442,11 @@ export function reserveCreditsAtomic(params: {
     }
 
     const sub = db.prepare(`SELECT * FROM user_subscriptions WHERE user_id = ?`).get(params.userId) as SubscriptionRow;
-    const wallet = db.prepare(`SELECT * FROM credit_wallets WHERE user_id = ?`).get(params.userId) as WalletRow;
-    const totalAvailable = wallet.monthly_credits_remaining + wallet.topup_credits_remaining;
+    const wallet = db.prepare(`SELECT * FROM credit_wallets WHERE user_id = ?`).get(params.userId) as WalletRow | undefined;
+    const monthlyRemaining = wallet?.monthly_credits_remaining !== null && wallet?.monthly_credits_remaining !== undefined ? Number(wallet.monthly_credits_remaining) : 5000;
+    const topupRemaining = wallet?.topup_credits_remaining !== null && wallet?.topup_credits_remaining !== undefined ? Number(wallet.topup_credits_remaining) : 0;
+    const monthlyUsed = wallet?.monthly_credits_used !== null && wallet?.monthly_credits_used !== undefined ? Number(wallet.monthly_credits_used) : 0;
+    const totalAvailable = monthlyRemaining + topupRemaining;
 
     if (totalAvailable < needed) {
       const canUseBasicAlternative = totalAvailable >= 1 && needed > 1;
@@ -458,12 +462,12 @@ export function reserveCreditsAtomic(params: {
       });
     }
 
-    const reserveFromMonthly = Math.min(wallet.monthly_credits_remaining, needed);
+    const reserveFromMonthly = Math.min(monthlyRemaining, needed);
     const reserveFromTopup = needed - reserveFromMonthly;
 
-    const newMonthlyRemaining = wallet.monthly_credits_remaining - reserveFromMonthly;
-    const newTopupRemaining = wallet.topup_credits_remaining - reserveFromTopup;
-    const newMonthlyUsed = wallet.monthly_credits_used + reserveFromMonthly;
+    const newMonthlyRemaining = monthlyRemaining - reserveFromMonthly;
+    const newTopupRemaining = topupRemaining - reserveFromTopup;
+    const newMonthlyUsed = monthlyUsed + reserveFromMonthly;
     const balanceAfter = newMonthlyRemaining + newTopupRemaining;
 
     if (newMonthlyRemaining < 0 || newTopupRemaining < 0) {

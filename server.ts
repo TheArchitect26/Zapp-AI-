@@ -28,30 +28,18 @@ import {
   processAndStoreDocument,
 } from './server/documents.ts';
 import {
-  classifyRequest,
-  estimateTokens,
   getAllProviderHealth,
   getModelCapabilities,
   getProviderCatalog,
   getRoutingPresets,
   isProviderKeyConfigured,
   logSystemError,
-  ProviderNotConfiguredError,
   resetProviderHealth,
-  runRoutedAIChat,
   sanitizeErrorMessage,
-  sanitizeUserFacingError,
   validateExternalProviderUrl,
-  type AttachedDocumentRow,
-  type ChatTurnInput,
 } from './server/ai-engine.ts';
 import { getAdminBillingDashboard } from './server/billing/analytics.ts';
-import {
-  calculateActualCredits,
-  estimateRequestCredits,
-  getAllPlans,
-  getAllTopupPackages,
-} from './server/billing/config.ts';
+import { getAllPlans, getAllTopupPackages, getPlanById } from './server/billing/config.ts';
 import {
   getPaymentGatewayStatus,
   initiateSubscriptionCheckout,
@@ -70,41 +58,76 @@ import {
   applyAdminCreditAdjustment,
   getUserBillingOverview,
   getUserCreditSummary,
-  InsufficientCreditsError,
-  refundReservationAtomic,
-  reserveCreditsAtomic,
   scheduleSubscriptionCancellation,
-  settleReservationAtomic,
 } from './server/billing/wallet.ts';
+import { getUserPersonaProfile, resetUserPersonaProfile } from './server/memory-engine.ts';
+import { generateExportArtifact } from './server/export.ts';
+import { createAiRouter } from './server/routes/ai.ts';
+import { createConnectionsRouter, createOAuthCallbackRouter } from './server/routes/connections.ts';
+import { createIntegrationsRouter } from './server/routes/integrations.ts';
+import { createOrchestrationRouter } from './server/routes/orchestration.ts';
+import { createToolsRouter } from './server/routes/tools.ts';
+import { createWhatsAppUserRouter, createWhatsAppWebhookRouter } from './server/routes/whatsapp.ts';
+import { createMasterWorkspacesRouter } from './server/routes/workspaces.ts';
+import { recoverInterruptedWorkspaceTasks } from './server/services/workspace-executor.ts';
+import { getOrchestrationRunSnapshot } from './server/agents/orchestrator.ts';
+import { getWorkspaceByIdForUser } from './server/agents/registry.ts';
+import type { OrchestrationMode } from './shared/orchestration.ts';
+import { recordAuditLog } from './server/services/audit-service.ts';
+import { createSqliteBackup, listBackups, verifyAndRestoreBackupToTemp } from './server/services/backup.ts';
 import {
-  getAdaptivePromptContext,
-  getUserPersonaProfile,
-  learnFromInteraction,
-  resetUserPersonaProfile,
-} from './server/memory-engine.ts';
-import { buildZappSystemPrompt } from './server/sa-knowledge.ts';
+  applyControlledBetaProfile,
+  createBetaInvite,
+  getBetaGovernanceConfig,
+  listBetaInvites,
+  purgeRetentionData,
+  purgeUserOwnedData,
+  revokeBetaInvite,
+  updateBetaGovernanceConfig,
+  validateAndConsumeBetaInvite,
+} from './server/services/beta-control.ts';
+import { listSecurityEvents } from './server/services/security-events.ts';
+import { getRecentSandboxLogs, probeSandboxCapabilities } from './server/security/sandbox-runner.ts';
+import { ChatRequestError, executeStreamingChatTurn } from './server/services/chat-service.ts';
+import {
+  buildHandoffSummary,
+  createTask,
+  deleteTask,
+  formatSaDate,
+  listTasks,
+  reorderTasks,
+  updateTask,
+} from './server/tracker.ts';
 import { getEmailDeliveryStatus, sendPasswordResetEmail } from './server/email.ts';
 import { verifyFirebaseIdToken } from './server/firebase-verify.ts';
 import { healthCheckMiddleware } from './server/health.ts';
 import {
   normalizePlanTier,
+  type Citation,
+  type ComplianceReminder,
+  type ExportFormat,
+  type KnowledgeMode,
   type LanguageCode,
   type PaymentGatewayId,
   type PlanTier,
   type PresetId,
   type ProviderId,
+  type TaskStatus,
   type UserRecord,
 } from './server/types.ts';
 import { ZAPP_TOOLS } from './shared/tools.ts';
 
 initDatabase();
+recoverInterruptedWorkspaceTasks();
 
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
 const captureRawBody = (req: express.Request, _res: express.Response, buf: Buffer) => {
-  (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+  const rawReq = req as express.Request & { rawBody?: string; rawBodyBuffer?: Buffer };
+  rawReq.rawBodyBuffer = buf;
+  rawReq.rawBody = buf.toString('utf8');
 };
 
 app.use(express.json({ limit: '4mb', verify: captureRawBody }));
@@ -154,6 +177,22 @@ const ALLOWED_SETTING_KEYS = new Set([
   'grace_period_days',
   'topup_expiry_days',
   'active_payment_gateway',
+  'beta_mode_enabled',
+  'beta_invite_only',
+  'global_ai_kill_switch',
+  'global_tools_kill_switch',
+  'beta_code_exec_mode',
+  'beta_max_autonomous_steps',
+  'beta_daily_cost_limit_usd',
+  'beta_daily_max_requests',
+  'retention_days_logs',
+  'retention_days_sessions',
+  'feature_workspaces',
+  'workspaces_rollout_stage',
+  'workspaces_rollout_pct',
+  'workspaces_max_per_user',
+  'workspaces_max_budget_usd',
+  'workspaces_kill_switch',
 ]);
 
 // Rate limiter in memory for auth & chat endpoints
@@ -240,7 +279,20 @@ app.post('/api/billing/webhook/:provider', (req, res) => {
   }
 });
 
+// Meta WhatsApp Cloud API webhook verification uses cryptographic X-Hub-Signature-256 (no browser CSRF header)
+app.use('/api/whatsapp', createWhatsAppWebhookRouter(checkRateLimit));
+
+// 3P OAuth completion callbacks (/auth/callback and /auth/callback/) must run outside /api CSRF & before SPA fallback
+app.use(createOAuthCallbackRouter());
+
 app.use('/api', verifyCsrfHeader);
+app.use('/api/ai', createAiRouter(checkRateLimit));
+app.use('/api', createConnectionsRouter(checkRateLimit));
+app.use('/api', createIntegrationsRouter(checkRateLimit));
+app.use('/api', createOrchestrationRouter(checkRateLimit));
+app.use('/api', createToolsRouter(checkRateLimit));
+app.use('/api', createWhatsAppUserRouter(checkRateLimit));
+app.use('/api', createMasterWorkspacesRouter(checkRateLimit));
 
 // ==================== AUTH ROUTES ====================
 
@@ -275,6 +327,7 @@ app.post('/api/auth/register', async (req, res) => {
       fullName?: string;
       claimAdmin?: boolean;
       adminPasscode?: string;
+      inviteCode?: string;
     };
 
     const email = String(body.email || '').trim().toLowerCase();
@@ -312,6 +365,12 @@ app.post('/api/auth/register', async (req, res) => {
         return;
       }
       role = 'admin';
+    } else if (getBetaGovernanceConfig().betaInviteOnly && hasAnyAdmin()) {
+      const inviteCheck = validateAndConsumeBetaInvite({ inviteCode: body.inviteCode, email });
+      if (!inviteCheck.ok) {
+        res.status(403).json({ error: inviteCheck.error || 'Beta invite code required.' });
+        return;
+      }
     }
 
     const id = crypto.randomUUID();
@@ -386,7 +445,7 @@ app.post('/api/auth/firebase', async (req, res) => {
       return;
     }
 
-    const body = req.body as { idToken?: string };
+    const body = req.body as { idToken?: string; inviteCode?: string };
     const idToken = String(body.idToken || '').trim();
     if (!idToken || idToken.length > 8192) {
       res.status(400).json({ error: 'Valid Google sign-in token is required.' });
@@ -404,11 +463,19 @@ app.post('/api/auth/firebase', async (req, res) => {
     let userRow = db.prepare(`SELECT * FROM users WHERE email = ?`).get(email) as UserRecord | undefined;
 
     if (!userRow) {
+      const role: 'user' | 'admin' =
+        !hasAnyAdmin() || email === 'msarhsig@gmail.com' ? 'admin' : 'user';
+      if (role !== 'admin' && getBetaGovernanceConfig().betaInviteOnly && hasAnyAdmin()) {
+        const inviteCheck = validateAndConsumeBetaInvite({ inviteCode: body.inviteCode, email });
+        if (!inviteCheck.ok) {
+          res.status(403).json({ error: inviteCheck.error || 'Beta invite code required.' });
+          return;
+        }
+      }
+
       const id = crypto.randomUUID();
       const randomPasswordHash = await hashPassword(crypto.randomBytes(24).toString('hex'));
       const fullName = String(decoded.name || email.split('@')[0] || 'Zapp User').trim().slice(0, 100);
-      const role: 'user' | 'admin' =
-        !hasAnyAdmin() || email === 'msarhsig@gmail.com' ? 'admin' : 'user';
 
       db.prepare(`
         INSERT INTO users (id, email, password_hash, full_name, role, plan_tier, preferred_language, theme_preference, memory_enabled, status, created_at, last_login_at)
@@ -608,11 +675,14 @@ app.post('/api/auth/complete-reset', async (req, res) => {
 
 // ==================== MODELS & TOOLS CATALOG ====================
 
-app.get('/api/models/presets', requireAuth, (_req, res) => {
+app.get('/api/models/presets', requireAuth, (req: AuthenticatedRequest, res) => {
   const capabilities = getModelCapabilities();
   const anyTextAvailable = capabilities.some((c) => c.available);
   const anyVisionAvailable = capabilities.some((c) => c.available && c.supports_vision === 1);
   const anySearchAvailable = capabilities.some((c) => c.available && c.supports_search === 1);
+
+  const userSummary = getUserCreditSummary(req.user!.id);
+  const effectivePlan = getPlanById(req.user!.role === 'admin' ? 'pro' : userSummary.planId);
 
   const presets = getRoutingPresets().map((preset) => {
     const available =
@@ -622,11 +692,15 @@ app.get('/api/models/presets', requireAuth, (_req, res) => {
         ? anySearchAvailable || anyTextAvailable
         : anyTextAvailable;
 
+    const planAllowed =
+      req.user!.role === 'admin' || effectivePlan.allowed_presets.includes(preset.preset_id);
+
     return {
       preset_id: preset.preset_id,
       display_name: preset.display_name,
       description: preset.description,
       available,
+      plan_allowed: planAllowed,
       enable_search: Boolean(preset.enable_search),
     };
   });
@@ -678,7 +752,7 @@ app.post('/api/projects', requireAuth, (req: AuthenticatedRequest, res) => {
     now,
     now
   );
-  const project = db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id);
+  const project = db.prepare(`SELECT * FROM projects WHERE id = ? AND user_id = ?`).get(id, req.user!.id);
   res.status(201).json({ project });
 });
 
@@ -707,7 +781,7 @@ app.patch('/api/projects/:id', requireAuth, (req: AuthenticatedRequest, res) => 
     UPDATE projects SET name = ?, description = ?, instructions = ?, category = ?, updated_at = ? WHERE id = ? AND user_id = ?
   `).run(name, description, instructions, category, new Date().toISOString(), project.id, req.user!.id);
 
-  const updated = db.prepare(`SELECT * FROM projects WHERE id = ?`).get(project.id);
+  const updated = db.prepare(`SELECT * FROM projects WHERE id = ? AND user_id = ?`).get(project.id, req.user!.id);
   res.json({ project: updated });
 });
 
@@ -745,7 +819,15 @@ app.get('/api/conversations', requireAuth, (req: AuthenticatedRequest, res) => {
 });
 
 app.post('/api/conversations', requireAuth, (req: AuthenticatedRequest, res) => {
-  const body = req.body as { title?: string; preset?: PresetId; projectId?: string | null; toolId?: string | null };
+  const body = req.body as {
+    title?: string;
+    preset?: PresetId;
+    projectId?: string | null;
+    toolId?: string | null;
+    research_enabled?: boolean;
+    workspaceId?: string | null;
+    orchestrationMode?: OrchestrationMode;
+  };
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
   const title = String(body.title || 'New conversation').trim().slice(0, 120) || 'New conversation';
@@ -755,6 +837,8 @@ app.post('/api/conversations', requireAuth, (req: AuthenticatedRequest, res) => 
     return;
   }
   const preset: PresetId = body.preset && ALLOWED_PRESETS.has(body.preset) ? body.preset : 'zapp-fast';
+  const researchEnabled =
+    body.research_enabled !== undefined ? (body.research_enabled ? 1 : 0) : preset === 'zapp-research' ? 1 : 0;
 
   let validProjectId: string | null = null;
   if (body.projectId) {
@@ -775,19 +859,48 @@ app.post('/api/conversations', requireAuth, (req: AuthenticatedRequest, res) => 
     validToolId = body.toolId;
   }
 
-  db.prepare(`
-    INSERT INTO conversations (id, user_id, project_id, title, preset, tool_id, is_pinned, is_archived, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-  `).run(id, req.user!.id, validProjectId, title, preset, validToolId, now, now);
+  const workspace = getWorkspaceByIdForUser(req.user!.id, body.workspaceId);
+  const validModes = new Set<OrchestrationMode>(['auto', 'single', 'parallel', 'sequential', 'consensus']);
+  const orchestrationMode: OrchestrationMode =
+    body.orchestrationMode && validModes.has(body.orchestrationMode)
+      ? body.orchestrationMode
+      : workspace.defaultMode;
 
-  const conv = db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(id);
+  db.prepare(`
+    INSERT INTO conversations (id, user_id, project_id, workspace_id, orchestration_mode, title, preset, tool_id, research_enabled, is_pinned, is_archived, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+  `).run(
+    id,
+    req.user!.id,
+    validProjectId,
+    workspace.id,
+    orchestrationMode,
+    title,
+    preset,
+    validToolId,
+    researchEnabled,
+    now,
+    now
+  );
+
+  const conv = db.prepare(`SELECT * FROM conversations WHERE id = ? AND user_id = ?`).get(id, req.user!.id);
   res.status(201).json({ conversation: conv });
 });
 
 app.patch('/api/conversations/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   const conv = db
     .prepare(`SELECT * FROM conversations WHERE id = ? AND user_id = ?`)
-    .get(req.params.id, req.user!.id) as { id: string; title: string; is_pinned: number; is_archived: number; preset: string; project_id: string | null } | undefined;
+    .get(req.params.id, req.user!.id) as {
+      id: string;
+      title: string;
+      is_pinned: number;
+      is_archived: number;
+      preset: string;
+      project_id: string | null;
+      workspace_id?: string | null;
+      orchestration_mode?: string | null;
+      research_enabled?: number;
+    } | undefined;
 
   if (!conv) {
     res.status(404).json({ error: 'Conversation not found.' });
@@ -800,6 +913,9 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthenticatedRequest, res
     is_archived?: boolean;
     preset?: PresetId;
     project_id?: string | null;
+    workspace_id?: string | null;
+    orchestration_mode?: OrchestrationMode;
+    research_enabled?: boolean;
   };
 
   if (body.preset !== undefined && !ALLOWED_PRESETS.has(body.preset)) {
@@ -811,6 +927,8 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthenticatedRequest, res
   const isPinned = body.is_pinned !== undefined ? (body.is_pinned ? 1 : 0) : conv.is_pinned;
   const isArchived = body.is_archived !== undefined ? (body.is_archived ? 1 : 0) : conv.is_archived;
   const preset = body.preset || conv.preset;
+  const researchEnabled =
+    body.research_enabled !== undefined ? (body.research_enabled ? 1 : 0) : Number(conv.research_enabled || 0);
   let projectId = conv.project_id;
   if (body.project_id !== undefined) {
     if (body.project_id === null || body.project_id === '') {
@@ -827,12 +945,34 @@ app.patch('/api/conversations/:id', requireAuth, (req: AuthenticatedRequest, res
     }
   }
 
-  db.prepare(`
-    UPDATE conversations SET title = ?, is_pinned = ?, is_archived = ?, preset = ?, project_id = ?, updated_at = ?
-    WHERE id = ? AND user_id = ?
-  `).run(title, isPinned, isArchived, preset, projectId, new Date().toISOString(), conv.id, req.user!.id);
+  let workspaceId = conv.workspace_id || 'ws-general-intelligence';
+  if (body.workspace_id !== undefined) {
+    workspaceId = getWorkspaceByIdForUser(req.user!.id, body.workspace_id).id;
+  }
+  const validModes = new Set<OrchestrationMode>(['auto', 'single', 'parallel', 'sequential', 'consensus']);
+  const orchestrationMode =
+    body.orchestration_mode !== undefined && validModes.has(body.orchestration_mode)
+      ? body.orchestration_mode
+      : conv.orchestration_mode || 'auto';
 
-  const updated = db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(conv.id);
+  db.prepare(`
+    UPDATE conversations SET title = ?, is_pinned = ?, is_archived = ?, preset = ?, project_id = ?, workspace_id = ?, orchestration_mode = ?, research_enabled = ?, updated_at = ?
+    WHERE id = ? AND user_id = ?
+  `).run(
+    title,
+    isPinned,
+    isArchived,
+    preset,
+    projectId,
+    workspaceId,
+    orchestrationMode,
+    researchEnabled,
+    new Date().toISOString(),
+    conv.id,
+    req.user!.id
+  );
+
+  const updated = db.prepare(`SELECT * FROM conversations WHERE id = ? AND user_id = ?`).get(conv.id, req.user!.id);
   res.json({ conversation: updated });
 });
 
@@ -852,13 +992,20 @@ app.get('/api/conversations/:id/messages', requireAuth, (req: AuthenticatedReque
     return;
   }
   const rows = db
-    .prepare(`SELECT id, conversation_id, role, content, citations_json, attachments_json, feedback, latency_ms, created_at FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC`)
+    .prepare(
+      `SELECT id, conversation_id, role, content, knowledge_mode, compliance_triggers_json, citations_json, attachments_json, orchestration_run_id, feedback, latency_ms, created_at FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC`
+    )
     .all(req.params.id, req.user!.id) as Array<Record<string, unknown>>;
 
   const messages = rows.map((m) => ({
     ...m,
+    knowledge_mode: m.knowledge_mode === 'live_data' ? 'live_data' : 'baseline_knowledge',
+    compliance_triggers: m.compliance_triggers_json ? JSON.parse(String(m.compliance_triggers_json)) : [],
     citations: m.citations_json ? JSON.parse(String(m.citations_json)) : [],
     attachments: m.attachments_json ? JSON.parse(String(m.attachments_json)) : [],
+    orchestration_run: m.orchestration_run_id
+      ? getOrchestrationRunSnapshot(req.user!.id, String(m.orchestration_run_id))
+      : null,
   }));
   res.json({ messages });
 });
@@ -877,6 +1024,270 @@ app.post('/api/messages/:id/feedback', requireAuth, (req: AuthenticatedRequest, 
     return;
   }
   res.json({ ok: true });
+});
+
+// ==================== PROJECT TRACKER CHECKLIST & CUSTOM EXPORTS ====================
+
+app.get('/api/tasks', requireAuth, (req: AuthenticatedRequest, res) => {
+  const projectId = req.query.projectId ? String(req.query.projectId) : null;
+  const conversationId = req.query.conversationId ? String(req.query.conversationId) : null;
+  const rawStatus = req.query.status ? String(req.query.status) : 'all';
+  const status =
+    rawStatus === 'open' || rawStatus === 'in_progress' || rawStatus === 'done'
+      ? (rawStatus as TaskStatus)
+      : 'all';
+
+  const tasks = listTasks({
+    userId: req.user!.id,
+    projectId,
+    conversationId,
+    status,
+  });
+  res.json({ tasks });
+});
+
+app.post('/api/tasks', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const body = req.body as {
+      title?: string;
+      projectId?: string | null;
+      conversationId?: string | null;
+      owner_label?: string | null;
+      due_date?: string | null;
+      status?: TaskStatus;
+    };
+    const task = createTask({
+      userId: req.user!.id,
+      projectId: body.projectId || null,
+      conversationId: body.conversationId || null,
+      title: String(body.title || ''),
+      ownerLabel: body.owner_label ?? null,
+      dueDate: body.due_date ?? null,
+      status: body.status,
+    });
+    res.status(201).json({ task });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create task.' });
+  }
+});
+
+app.patch('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const body = req.body as {
+      title?: string;
+      status?: TaskStatus;
+      owner_label?: string | null;
+      due_date?: string | null;
+      sort_order?: number;
+    };
+    const task = updateTask(req.user!.id, req.params.id, body);
+    res.json({ task });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to update task.';
+    res.status(msg === 'Task not found.' ? 404 : 400).json({ error: msg });
+  }
+});
+
+app.post('/api/tasks/reorder', requireAuth, (req: AuthenticatedRequest, res) => {
+  const orderedIds = Array.isArray((req.body as { orderedIds?: unknown }).orderedIds)
+    ? ((req.body as { orderedIds: string[] }).orderedIds)
+    : [];
+  reorderTasks(req.user!.id, orderedIds);
+  res.json({ ok: true });
+});
+
+app.delete('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const removed = deleteTask(req.user!.id, req.params.id);
+  if (!removed) {
+    res.status(404).json({ error: 'Task not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/tracker/handoff', requireAuth, (req: AuthenticatedRequest, res) => {
+  const body = req.body as { projectId?: string | null; conversationId?: string | null; title?: string };
+  let scopeTitle = body.title?.trim() || '';
+  if (!scopeTitle && body.projectId) {
+    const p = db
+      .prepare(`SELECT name FROM projects WHERE id = ? AND user_id = ?`)
+      .get(body.projectId, req.user!.id) as { name: string } | undefined;
+    if (p) scopeTitle = `${p.name} — Session Handoff`;
+  }
+  if (!scopeTitle && body.conversationId) {
+    const c = db
+      .prepare(`SELECT title FROM conversations WHERE id = ? AND user_id = ?`)
+      .get(body.conversationId, req.user!.id) as { title: string } | undefined;
+    if (c) scopeTitle = `${c.title} — Session Handoff`;
+  }
+
+  const handoff = buildHandoffSummary({
+    userId: req.user!.id,
+    projectId: body.projectId || null,
+    conversationId: body.conversationId || null,
+    title: scopeTitle || undefined,
+  });
+  res.json({ handoff });
+});
+
+app.post('/api/export', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const body = req.body as {
+      format?: string;
+      sourceType?: string;
+      messageId?: string;
+      conversationId?: string;
+      projectId?: string;
+      title?: string;
+    };
+
+    const format = String(body.format || '').toLowerCase() as ExportFormat;
+    if (format !== 'csv' && format !== 'pdf' && format !== 'json') {
+      res.status(400).json({ error: 'Invalid export format. Choose CSV, PDF, or JSON.' });
+      return;
+    }
+
+    const sourceType: 'message' | 'handoff' | 'tracker' =
+      body.sourceType === 'handoff' || body.sourceType === 'tracker' ? body.sourceType : 'message';
+
+    let title = String(body.title || '').trim().slice(0, 120);
+    let conversationTitle: string | null = null;
+    let projectTitle: string | null = null;
+    let markdownContent = '';
+    let knowledgeMode: KnowledgeMode = 'baseline_knowledge';
+    let citations: Citation[] = [];
+    let complianceReminders: ComplianceReminder[] = [];
+    let createdAt = new Date().toISOString();
+
+    if (sourceType === 'message') {
+      if (!body.messageId) {
+        res.status(400).json({ error: 'A valid messageId is required to export a response.' });
+        return;
+      }
+      const msgRow = db
+        .prepare(
+          `SELECT m.*, c.title AS conv_title, c.project_id
+           FROM messages m
+           JOIN conversations c ON c.id = m.conversation_id
+           WHERE m.id = ? AND m.user_id = ?`
+        )
+        .get(body.messageId, req.user!.id) as
+        | {
+            id: string;
+            content: string;
+            knowledge_mode?: string;
+            compliance_triggers_json?: string | null;
+            citations_json?: string | null;
+            created_at: string;
+            conv_title?: string;
+            project_id?: string | null;
+          }
+        | undefined;
+
+      if (!msgRow) {
+        res.status(404).json({ error: 'Message not found or access denied.' });
+        return;
+      }
+
+      markdownContent = msgRow.content || '';
+      if (!markdownContent.trim()) {
+        res.status(400).json({ error: 'Cannot export an empty response.' });
+        return;
+      }
+      knowledgeMode = msgRow.knowledge_mode === 'live_data' ? 'live_data' : 'baseline_knowledge';
+      citations = msgRow.citations_json ? (JSON.parse(msgRow.citations_json) as Citation[]) : [];
+      complianceReminders = msgRow.compliance_triggers_json
+        ? (JSON.parse(msgRow.compliance_triggers_json) as ComplianceReminder[])
+        : [];
+      createdAt = msgRow.created_at;
+      conversationTitle = msgRow.conv_title || null;
+
+      if (msgRow.project_id) {
+        const p = db
+          .prepare(`SELECT name FROM projects WHERE id = ? AND user_id = ?`)
+          .get(msgRow.project_id, req.user!.id) as { name: string } | undefined;
+        if (p) projectTitle = p.name;
+      }
+
+      if (!title) {
+        title = conversationTitle ? `Zapp AI — ${conversationTitle}` : 'Zapp AI Response Export';
+      }
+
+      const artifact = await generateExportArtifact({
+        format,
+        sourceType: 'message',
+        title,
+        conversationTitle,
+        projectTitle,
+        markdownContent,
+        knowledgeMode,
+        citations,
+        complianceReminders,
+        createdAt,
+      });
+
+      const safeDateSlug = formatSaDate(createdAt).replace(/\//g, '-');
+      const filename = `zapp-ai-export-${safeDateSlug}.${artifact.extension}`;
+      res.setHeader('Content-Type', artifact.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(artifact.buffer);
+      return;
+    }
+
+    // Tracker or Handoff export
+    const tasks = listTasks({
+      userId: req.user!.id,
+      projectId: body.projectId || null,
+      conversationId: body.conversationId || null,
+    });
+
+    if (body.projectId) {
+      const p = db
+        .prepare(`SELECT name FROM projects WHERE id = ? AND user_id = ?`)
+        .get(body.projectId, req.user!.id) as { name: string } | undefined;
+      if (p) projectTitle = p.name;
+    }
+    if (body.conversationId) {
+      const c = db
+        .prepare(`SELECT title FROM conversations WHERE id = ? AND user_id = ?`)
+        .get(body.conversationId, req.user!.id) as { title: string } | undefined;
+      if (c) conversationTitle = c.title;
+    }
+
+    const handoff = buildHandoffSummary({
+      userId: req.user!.id,
+      projectId: body.projectId || null,
+      conversationId: body.conversationId || null,
+      title:
+        title ||
+        (projectTitle
+          ? `${projectTitle} — Session Handoff`
+          : conversationTitle
+          ? `${conversationTitle} — Session Handoff`
+          : 'Zapp AI Project Handoff'),
+    });
+
+    const artifact = await generateExportArtifact({
+      format,
+      sourceType,
+      title: handoff.title,
+      conversationTitle,
+      projectTitle,
+      markdownContent: handoff.markdownSummary,
+      knowledgeMode: 'baseline_knowledge',
+      tasks,
+      handoff,
+      createdAt: handoff.generatedAt,
+    });
+
+    const safeDateSlug = formatSaDate(handoff.generatedAt).replace(/\//g, '-');
+    const filename = `zapp-ai-${sourceType}-${safeDateSlug}.${artifact.extension}`;
+    res.setHeader('Content-Type', artifact.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(artifact.buffer);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to generate export.' });
+  }
 });
 
 // ==================== DOCUMENTS & MEMORY ====================
@@ -987,7 +1398,7 @@ app.post('/api/memories', requireAuth, (req: AuthenticatedRequest, res) => {
     INSERT INTO user_memories (id, user_id, category, content, source_conversation_id, mention_count, confidence, last_seen_at, updated_at, created_at)
     VALUES (?, ?, ?, ?, ?, 1, 0.9, ?, ?, ?)
   `).run(id, req.user!.id, String(body.category || 'preference').slice(0, 40), content, body.sourceConversationId || null, now, now, now);
-  const memory = db.prepare(`SELECT * FROM user_memories WHERE id = ?`).get(id);
+  const memory = db.prepare(`SELECT * FROM user_memories WHERE id = ? AND user_id = ?`).get(id, req.user!.id);
   res.status(201).json({ memory });
 });
 
@@ -1014,7 +1425,7 @@ app.patch('/api/memories/:id', requireAuth, (req: AuthenticatedRequest, res) => 
     req.params.id,
     req.user!.id
   );
-  const memory = db.prepare(`SELECT * FROM user_memories WHERE id = ?`).get(req.params.id);
+  const memory = db.prepare(`SELECT * FROM user_memories WHERE id = ? AND user_id = ?`).get(req.params.id, req.user!.id);
   res.json({ memory });
 });
 
@@ -1176,10 +1587,11 @@ app.post('/api/chat/stream', requireAuth, async (req: AuthenticatedRequest, res)
     res.status(429).json({ error: 'Rate limit reached (30 messages per minute). Please wait briefly.' });
     return;
   }
-  const body = req.body as {
+  const body = (req.body || {}) as {
     conversationId?: string;
     message?: string;
     preset?: PresetId;
+    preferredProvider?: ProviderId;
     projectId?: string | null;
     toolId?: string | null;
     attachmentIds?: string[];
@@ -1187,469 +1599,36 @@ app.post('/api/chat/stream', requireAuth, async (req: AuthenticatedRequest, res)
     regenerate?: boolean;
   };
 
-  const userMessageText = String(body.message || '').trim();
-  if (!userMessageText && !body.regenerate) {
-    res.status(400).json({ error: 'Message cannot be empty.' });
-    return;
-  }
-
-  const presetId: PresetId = ['zapp-fast', 'zapp-reason', 'zapp-research', 'zapp-vision'].includes(String(body.preset))
-    ? (body.preset as PresetId)
-    : 'zapp-fast';
-
-  // 1. Retrieve subscription, trigger monthly period rollover check, and load active plan config
-  const preCreditSummary = getUserCreditSummary(user.id);
-  const plans = getAllPlans(true);
-  const effectivePlan = plans.find((p) => p.id === preCreditSummary.planId) || plans[0];
-
-  // Enforce plan daily request ceiling (protecting abuse even within credit balance)
-  const tierLimitSettingKey = `${effectivePlan.id}_daily_messages`;
-  const dailyLimit = Math.max(
-    1,
-    Number(getSetting(tierLimitSettingKey, String(effectivePlan.daily_request_limit))) || effectivePlan.daily_request_limit
-  );
-  const startOfDay = new Date();
-  startOfDay.setUTCHours(0, 0, 0, 0);
-  const todayCountRow = db
-    .prepare(`SELECT COUNT(*) as count FROM messages WHERE user_id = ? AND role = 'user' AND created_at >= ?`)
-    .get(user.id, startOfDay.toISOString()) as { count: number };
-
-  if (todayCountRow.count >= dailyLimit) {
-    res.status(429).json({
-      error: `Daily request limit of ${dailyLimit} messages reached for the ${effectivePlan.name} plan.`,
-      code: 'DAILY_LIMIT_REACHED',
-    });
-    return;
-  }
-
-  // Validate conversation / project / tool references WITHOUT mutating messages yet
-  let conversationId = body.conversationId || '';
-  let existingConv: { id: string; project_id: string | null; tool_id: string | null } | undefined;
-  let validProjectId: string | null = null;
-  let validToolId: string | null = null;
-
-  if (conversationId) {
-    existingConv = db
-      .prepare(`SELECT id, project_id, tool_id FROM conversations WHERE id = ? AND user_id = ?`)
-      .get(conversationId, user.id) as { id: string; project_id: string | null; tool_id: string | null } | undefined;
-    if (!existingConv) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
-    }
-    validProjectId = existingConv.project_id;
-    validToolId = existingConv.tool_id;
-  } else {
-    if (body.projectId) {
-      const p = db.prepare(`SELECT id FROM projects WHERE id = ? AND user_id = ?`).get(body.projectId, user.id);
-      if (!p) {
-        res.status(403).json({ error: 'Invalid project reference.' });
-        return;
-      }
-      validProjectId = body.projectId;
-    }
-    if (body.toolId) {
-      if (!ZAPP_TOOLS.some((t) => t.id === body.toolId)) {
-        res.status(400).json({ error: 'Invalid tool reference.' });
-        return;
-      }
-      validToolId = body.toolId;
-    }
-  }
-
-  let promptForModel = userMessageText;
-  let attachmentIds = Array.isArray(body.attachmentIds)
-    ? body.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 6)
-    : [];
-  let regenTargetAssistantId: string | null = null;
-
-  if (body.regenerate && conversationId) {
-    const lastMessages = db
-      .prepare(`SELECT id, role, content, attachments_json FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 2`)
-      .all(conversationId, user.id) as Array<{ id: string; role: string; content: string; attachments_json: string | null }>;
-
-    if (lastMessages[0]?.role === 'assistant') {
-      regenTargetAssistantId = lastMessages[0].id;
-      const prevUser = lastMessages[1];
-      if (!prevUser || prevUser.role !== 'user') {
-        res.status(400).json({ error: 'No preceding user prompt to regenerate.' });
-        return;
-      }
-      promptForModel = prevUser.content;
-      if (prevUser.attachments_json) {
-        const parsedAtt = JSON.parse(prevUser.attachments_json) as Array<{ id: string }>;
-        attachmentIds = parsedAtt.map((a) => a.id);
-      }
-    } else if (lastMessages[0]?.role === 'user') {
-      promptForModel = lastMessages[0].content;
-    }
-  }
-
-  let projectInstructions = '';
-  const projectDocIds: string[] = [];
-  if (validProjectId) {
-    const project = db
-      .prepare(`SELECT instructions FROM projects WHERE id = ? AND user_id = ?`)
-      .get(validProjectId, user.id) as { instructions: string } | undefined;
-    if (project) projectInstructions = project.instructions;
-
-    const pDocs = db
-      .prepare(`SELECT id FROM documents WHERE project_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 4`)
-      .all(validProjectId, user.id) as Array<{ id: string }>;
-    for (const d of pDocs) projectDocIds.push(d.id);
-  }
-
-  const allDocIds = Array.from(new Set([...attachmentIds, ...projectDocIds]));
-  let attachedDocs: AttachedDocumentRow[] = [];
-  if (allDocIds.length > 0) {
-    const placeholders = allDocIds.map(() => '?').join(',');
-    attachedDocs = db
-      .prepare(`SELECT id, user_id, filename, mime_type, extracted_text, storage_path FROM documents WHERE user_id = ? AND id IN (${placeholders})`)
-      .all(user.id, ...allDocIds) as AttachedDocumentRow[];
-  }
-
-  const activeTool = validToolId ? ZAPP_TOOLS.find((t) => t.id === validToolId) : undefined;
-  const memoryFeatureEnabled = getSetting('feature_memory', 'true') === 'true';
-  const adaptiveMemory =
-    user.memory_enabled && memoryFeatureEnabled
-      ? getAdaptivePromptContext({
-          userId: user.id,
-          currentConversationId: conversationId || null,
-          currentQuery: promptForModel,
-        })
-      : { rankedMemories: [], personaGuidance: '', crossThreadContext: [] };
-
-  const historyRows = conversationId
-    ? (db
-        .prepare(`SELECT role, content FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC`)
-        .all(conversationId, user.id) as ChatTurnInput[])
-    : [];
-
-  const priorHistory =
-    body.regenerate && regenTargetAssistantId
-      ? historyRows.slice(0, Math.max(0, historyRows.length - 2))
-      : body.regenerate
-      ? historyRows.slice(0, Math.max(0, historyRows.length - 1))
-      : historyRows;
-
-  const webResearchRequested =
-    getSetting('feature_web_research', 'true') === 'true' &&
-    (Boolean(body.webResearch) || presetId === 'zapp-research');
-
-  const saEnabled = getSetting('feature_sa_intelligence', 'true') === 'true';
-  const { systemInstruction, saDomainsUsed } = buildZappSystemPrompt({
-    preferredLanguage: user.preferred_language,
-    toolPrompt: activeTool?.systemPrompt,
-    projectInstructions,
-    rankedMemories: adaptiveMemory.rankedMemories,
-    personaGuidance: adaptiveMemory.personaGuidance,
-    crossThreadContext: adaptiveMemory.crossThreadContext,
-    saEnabled,
-    userQuery: promptForModel,
-    hasWebSearch: webResearchRequested,
-  });
-
-  // 2. Classify task, estimate credit requirement & enforce plan/cost-protection rules BEFORE reserving or writing chat rows
-  const classification = classifyRequest({
-    presetId,
-    userMessage: promptForModel,
-    history: priorHistory,
-    systemInstruction,
-    attachments: attachedDocs,
-    webResearchRequested,
-    toolId: activeTool?.id || null,
-  });
-
-  const hasVisionAttachment = attachedDocs.some((d) => d.mime_type.startsWith('image/'));
-  const hasBinaryDocument = attachedDocs.some((d) => d.mime_type === 'application/pdf');
-  const totalDocChars = attachedDocs.reduce((acc, d) => acc + (d.extracted_text?.length || 0), 0);
-
-  const estimate = estimateRequestCredits({
-    plan: effectivePlan,
-    presetId,
-    classification,
-    promptText: promptForModel,
-    toolId: activeTool?.id || null,
-    attachmentCount: attachedDocs.length,
-    totalDocChars,
-    hasVisionAttachment,
-    hasBinaryDocument,
-  });
-
-  if (estimate.blockedByProtectionReason) {
-    res.status(403).json({
-      error: estimate.blockedByProtectionReason,
-      code: 'COST_PROTECTION',
-      canUseBasicAlternative: presetId !== 'zapp-fast',
-      credits: preCreditSummary,
-    });
-    return;
-  }
-
-  if (estimate.blockedByPlanReason) {
-    res.status(403).json({
-      error: estimate.blockedByPlanReason,
-      code: 'PLAN_RESTRICTED',
-      canUseBasicAlternative: presetId !== 'zapp-fast',
-      credits: preCreditSummary,
-    });
-    return;
-  }
-
-  // 3. Atomically check balance & reserve estimated credits BEFORE calling AI
-  const billingRequestId = crypto.randomUUID();
   try {
-    reserveCreditsAtomic({
-      userId: user.id,
-      requestId: billingRequestId,
-      estimatedCredits: estimate.estimatedCredits,
-      taskCategory: estimate.taskCategory,
-      userVisibleLabel: estimate.userVisibleLabel,
-    });
-  } catch (err) {
-    if (err instanceof InsufficientCreditsError) {
-      res.status(402).json({
-        error: err.message,
-        code: 'INSUFFICIENT_CREDITS',
-        requiredCredits: err.requiredCredits,
-        availableCredits: err.availableCredits,
-        canUseBasicAlternative: err.canUseBasicAlternative,
-        credits: getUserCreditSummary(user.id),
-      });
-      return;
-    }
-    res.status(409).json({
-      error: err instanceof Error ? err.message : 'Unable to reserve credits for this request.',
-    });
-    return;
-  }
-
-  // 4. Persist conversation / user prompt only after credits are safely reserved
-  const now = new Date().toISOString();
-  try {
-    if (!conversationId) {
-      conversationId = crypto.randomUUID();
-      const autoTitle = userMessageText.replace(/\s+/g, ' ').slice(0, 64) || 'New conversation';
-      db.prepare(`
-        INSERT INTO conversations (id, user_id, project_id, title, preset, tool_id, is_pinned, is_archived, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-      `).run(conversationId, user.id, validProjectId, autoTitle, presetId, validToolId, now, now);
-    } else {
-      db.prepare(`UPDATE conversations SET preset = ?, updated_at = ? WHERE id = ?`).run(presetId, now, conversationId);
-    }
-
-    if (body.regenerate) {
-      if (regenTargetAssistantId) {
-        db.prepare(`DELETE FROM messages WHERE id = ? AND user_id = ?`).run(regenTargetAssistantId, user.id);
-      }
-    } else {
-      const attachmentMeta: Array<{ id: string; filename: string; mime_type: string; size_bytes: number }> = [];
-      if (attachmentIds.length > 0) {
-        const placeholders = attachmentIds.map(() => '?').join(',');
-        const docRows = db
-          .prepare(`SELECT id, filename, mime_type, size_bytes FROM documents WHERE user_id = ? AND id IN (${placeholders})`)
-          .all(user.id, ...attachmentIds) as Array<{ id: string; filename: string; mime_type: string; size_bytes: number }>;
-        attachmentMeta.push(...docRows);
-      }
-
-      db.prepare(`
-        INSERT INTO messages (id, conversation_id, user_id, role, content, attachments_json, created_at)
-        VALUES (?, ?, ?, 'user', ?, ?, ?)
-      `).run(
-        crypto.randomUUID(),
-        conversationId,
-        user.id,
-        promptForModel,
-        attachmentMeta.length > 0 ? JSON.stringify(attachmentMeta) : null,
-        now
-      );
-    }
-  } catch (persistErr) {
-    refundReservationAtomic({
-      requestId: billingRequestId,
-      userId: user.id,
-      reason: 'Conversation initialization failed before AI request',
-    });
-    res.status(500).json({ error: 'Unable to save message. Reserved credits have been refunded.' });
-    return;
-  }
-
-  // Setup SSE headers (disable proxy buffering for Nginx / Cloudflare / PaaS gateways)
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders?.();
-
-  const abortController = new AbortController();
-  let clientClosed = false;
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      clientClosed = true;
-      abortController.abort();
-    }
-  });
-
-  const sendEvent = (event: string, payload: unknown) => {
-    if (clientClosed || res.writableEnded) return;
-    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
-  };
-
-  sendEvent('conversation', { conversationId });
-
-  let accumulatedOutput = '';
-  let settlementDone = false;
-
-  try {
-    await runRoutedAIChat({
-      userId: user.id,
-      planTier: effectivePlan.id,
-      presetId,
-      systemInstruction,
-      saDomains: saDomainsUsed,
-      history: priorHistory,
-      userMessage: promptForModel,
-      attachments: attachedDocs,
-      webResearchRequested,
-      toolId: activeTool?.id || null,
-      signal: abortController.signal,
-      callbacks: {
-        onMeta: (meta) => sendEvent('meta', meta),
-        onChunk: (text) => {
-          accumulatedOutput += text;
-          sendEvent('delta', { text });
-        },
-        onDone: (result) => {
-          const assistantMsgId = crypto.randomUUID();
-          const savedAt = new Date().toISOString();
-          if (result.fullText.trim().length > 0) {
-            db.prepare(`
-              INSERT INTO messages (id, conversation_id, user_id, role, content, model_used, provider_used, citations_json, prompt_tokens, completion_tokens, latency_ms, created_at)
-              VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
-              assistantMsgId,
-              conversationId,
-              user.id,
-              result.fullText,
-              result.model,
-              result.provider,
-              result.citations.length > 0 ? JSON.stringify(result.citations) : null,
-              result.promptTokens,
-              result.completionTokens,
-              result.latencyMs,
-              savedAt
-            );
-            db.prepare(`UPDATE conversations SET updated_at = ? WHERE id = ?`).run(savedAt, conversationId);
-          }
-
-          // Reconcile actual AI usage into final credit charge & refund excess reserved credits
-          const actualCalc = calculateActualCredits({
-            providerId: result.provider,
-            modelId: result.model,
-            promptTokens: result.promptTokens,
-            completionTokens: result.completionTokens,
-            fallbackTextLength: result.fullText.length,
-            taskCategory: estimate.taskCategory,
-            hasVisionAttachment,
-            hasBinaryDocument,
-            reservedCap: estimate.estimatedCredits,
-          });
-
-          const settled = settleReservationAtomic({
-            requestId: billingRequestId,
-            userId: user.id,
-            actualCredits: result.fullText.trim().length > 0 ? actualCalc.actualCredits : 0,
-            actualCostUsd: actualCalc.actualCostUsd,
-            userVisibleLabel: estimate.userVisibleLabel,
-          });
-          settlementDone = true;
-
-          // Continuously learn durable facts, preferences, and evolving user persona across conversations
-          let learningResult = { memoriesUpdated: false, personaUpdated: false };
-          if (user.memory_enabled && memoryFeatureEnabled && result.fullText.trim().length > 0 && !body.regenerate) {
-            try {
-              learningResult = learnFromInteraction({
-                userId: user.id,
-                conversationId,
-                userMessage: promptForModel,
-                assistantMessage: result.fullText,
-                presetId,
-              });
-            } catch {
-              // Non-fatal background learning guard
-            }
-          }
-
-          // Strictly expose user-safe credit summary & citations (ZERO model/provider/USD exposure)
-          sendEvent('done', {
-            messageId: assistantMsgId,
-            conversationId,
-            citations: result.citations,
-            latencyMs: result.latencyMs,
-            creditsCharged: settled.chargedCredits,
-            credits: settled.summary,
-            memoriesUpdated: learningResult.memoriesUpdated,
-            personaUpdated: learningResult.personaUpdated,
-          });
-        },
+    const googleWorkspaceToken = req.header('x-google-workspace-token')?.trim() || undefined;
+    await executeStreamingChatTurn(
+      {
+        user,
+        conversationId: body.conversationId,
+        message: body.message,
+        preset: body.preset,
+        preferredProvider: body.preferredProvider,
+        projectId: body.projectId,
+        toolId: body.toolId,
+        attachmentIds: body.attachmentIds,
+        webResearch: body.webResearch,
+        regenerate: body.regenerate,
+        googleWorkspaceToken,
       },
-    });
+      res,
+      { enableVoiceAudio: false }
+    );
   } catch (err) {
-    if (!settlementDone) {
-      if (abortController.signal.aborted) {
-        if (accumulatedOutput.trim().length > 0) {
-          // Interrupted stream after partial output: reconcile partial usage accurately and refund unused credits
-          const estPartialTokens = Math.max(10, estimateTokens(accumulatedOutput));
-          const partialCredits = Math.max(
-            1,
-            Math.min(
-              estimate.estimatedCredits,
-              Math.ceil((estPartialTokens / Math.max(100, classification.expectedOutputTokens)) * estimate.estimatedCredits)
-            )
-          );
-          const partialCostUsd = Number(((estPartialTokens / 1_000_000) * 0.5).toFixed(6));
-          settleReservationAtomic({
-            requestId: billingRequestId,
-            userId: user.id,
-            actualCredits: partialCredits,
-            actualCostUsd: partialCostUsd,
-            userVisibleLabel: estimate.userVisibleLabel,
-            partial: true,
-          });
-        } else {
-          refundReservationAtomic({
-            requestId: billingRequestId,
-            userId: user.id,
-            reason: 'Streaming cancelled before response generation',
-          });
-        }
-        settlementDone = true;
-      } else {
-        refundReservationAtomic({
-          requestId: billingRequestId,
-          userId: user.id,
-          reason: 'AI request failed; reserved credits refunded',
+    if (!res.headersSent) {
+      if (err instanceof ChatRequestError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          ...(err.code ? { code: err.code } : {}),
+          ...(err.extra || {}),
         });
-        settlementDone = true;
+        return;
       }
-    }
-
-    if (!abortController.signal.aborted) {
-      const userMessage = sanitizeUserFacingError(err, {
-        allMissingKeys: err instanceof ProviderNotConfiguredError,
-      });
-      const code = err instanceof ProviderNotConfiguredError ? 'SERVICE_UNCONFIGURED' : 'GENERATION_ERROR';
-      sendEvent('error', { code, error: userMessage });
-    }
-  } finally {
-    if (!settlementDone) {
-      refundReservationAtomic({
-        requestId: billingRequestId,
-        userId: user.id,
-        reason: 'Incomplete AI stream finalized with refund',
-      });
-    }
-    if (!res.writableEnded) {
-      res.end();
+      res.status(500).json({ error: 'Unable to start AI response stream.' });
     }
   }
 });
@@ -1940,6 +1919,16 @@ app.patch('/api/admin/users/:id', requireAdmin, (req: AuthenticatedRequest, res)
   const updated = db
     .prepare(`SELECT id, email, full_name, role, plan_tier, preferred_language, status, created_at, last_login_at FROM users WHERE id = ?`)
     .get(targetId);
+  recordAuditLog({
+    actorUserId: req.user!.id,
+    actorEmail: req.user!.email,
+    actorRole: req.user!.role,
+    action: 'admin.user.update',
+    resourceType: 'user',
+    resourceId: targetId,
+    ipAddress: req.ip,
+    details: { role, planTier, status },
+  });
   res.json({ user: updated });
 });
 
@@ -2086,6 +2075,16 @@ app.post('/api/admin/credits/adjust', requireAdmin, (req: AuthenticatedRequest, 
       reason,
       adminId: req.user!.id,
     });
+    recordAuditLog({
+      actorUserId: req.user!.id,
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'admin.credits.adjust',
+      resourceType: 'credit_wallet',
+      resourceId: userId,
+      ipAddress: req.ip,
+      details: { transactionType, bucket, amount, reason },
+    });
     res.json({ ok: true, summary });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to adjust credits.' });
@@ -2127,7 +2126,7 @@ app.post('/api/admin/users/:id/reset-code', requireAdmin, (req, res) => {
   res.json({ email: target.email, resetCode: rawCode, expiresInMinutes: 30 });
 });
 
-app.patch('/api/admin/providers/:id', requireAdmin, (req, res) => {
+app.patch('/api/admin/providers/:id', requireAdmin, (req: AuthenticatedRequest, res) => {
   const providerId = req.params.id as ProviderId;
   const existing = db.prepare(`SELECT * FROM ai_providers WHERE id = ?`).get(providerId) as { base_url: string; is_enabled: number; priority: number } | undefined;
   if (!existing) {
@@ -2155,6 +2154,17 @@ app.patch('/api/admin/providers/:id', requireAdmin, (req, res) => {
     new Date().toISOString(),
     providerId
   );
+
+  recordAuditLog({
+    actorUserId: req.user!.id,
+    actorEmail: req.user!.email,
+    actorRole: req.user!.role,
+    action: 'admin.provider.update',
+    resourceType: 'ai_provider',
+    resourceId: providerId,
+    ipAddress: req.ip,
+    details: { is_enabled: Boolean(isEnabled), priority },
+  });
 
   res.json({ ok: true });
 });
@@ -2234,17 +2244,171 @@ app.patch('/api/admin/routing/:presetId', requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-app.patch('/api/admin/settings', requireAdmin, (req, res) => {
+app.patch('/api/admin/settings', requireAdmin, (req: AuthenticatedRequest, res) => {
   const updates = req.body as Record<string, string | number | boolean>;
   const allowedKeys = ALLOWED_SETTING_KEYS;
 
   const stmt = db.prepare(`INSERT INTO system_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
+  const changedKeys: string[] = [];
   for (const [k, v] of Object.entries(updates)) {
     if (allowedKeys.has(k)) {
       stmt.run(k, String(v));
+      changedKeys.push(k);
     }
   }
+  if (changedKeys.length > 0) {
+    recordAuditLog({
+      actorUserId: req.user!.id,
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'admin.settings.update',
+      resourceType: 'system_settings',
+      ipAddress: req.ip,
+      details: { changedKeys },
+    });
+  }
   res.json({ ok: true });
+});
+
+// ==================== USER PRIVACY & ADMIN BETA GOVERNANCE / BACKUPS ====================
+
+app.delete('/api/privacy/purge-my-data', requireAuth, (req: AuthenticatedRequest, res) => {
+  const summary = purgeUserOwnedData(req.user!.id);
+  res.json({ ok: true, ...summary });
+});
+
+app.get('/api/admin/beta-controls', requireAdmin, async (_req, res) => {
+  res.json({
+    config: getBetaGovernanceConfig(),
+    sandbox: await probeSandboxCapabilities(),
+  });
+});
+
+app.patch('/api/admin/beta-controls', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const config = updateBetaGovernanceConfig((req.body || {}) as Parameters<typeof updateBetaGovernanceConfig>[0], req.user!.id);
+  recordAuditLog({
+    actorUserId: req.user!.id,
+    actorEmail: req.user!.email,
+    actorRole: req.user!.role,
+    action: 'admin.beta_controls.update',
+    resourceType: 'system_settings',
+    ipAddress: req.ip,
+    details: config as unknown as Record<string, unknown>,
+  });
+  res.json({ config });
+});
+
+app.post('/api/admin/beta-controls/apply-beta-profile', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const config = applyControlledBetaProfile(req.user!.id);
+  recordAuditLog({
+    actorUserId: req.user!.id,
+    actorEmail: req.user!.email,
+    actorRole: req.user!.role,
+    action: 'admin.beta_controls.apply_profile',
+    resourceType: 'system_settings',
+    ipAddress: req.ip,
+    details: config as unknown as Record<string, unknown>,
+  });
+  res.json({ config });
+});
+
+app.get('/api/admin/beta-invites', requireAdmin, (_req, res) => {
+  res.json({ invites: listBetaInvites() });
+});
+
+app.post('/api/admin/beta-invites', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as { email?: string | null; maxUses?: number; expiresInDays?: number };
+  const created = createBetaInvite({
+    email: body.email,
+    maxUses: body.maxUses,
+    expiresInDays: body.expiresInDays,
+    createdBy: req.user!.id,
+  });
+  res.status(201).json({ invite: created });
+});
+
+app.delete('/api/admin/beta-invites/:id', requireAdmin, (req, res) => {
+  const revoked = revokeBetaInvite(String(req.params.id));
+  if (!revoked) {
+    res.status(404).json({ error: 'Invite not found or already revoked.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/security-events', requireAdmin, (req, res) => {
+  const severity = req.query.severity ? String(req.query.severity) : undefined;
+  const limit = req.query.limit ? Number(req.query.limit) : 50;
+  const events = listSecurityEvents({
+    severity: severity && ['info', 'warning', 'high', 'critical'].includes(severity) ? (severity as 'info' | 'warning' | 'high' | 'critical') : undefined,
+    limit,
+  });
+  res.json({ events });
+});
+
+app.get('/api/admin/sandbox/status', requireAdmin, async (_req, res) => {
+  res.json({
+    capabilities: await probeSandboxCapabilities(),
+    recentTelemetry: getRecentSandboxLogs(40),
+  });
+});
+
+app.get('/api/admin/backups', requireAdmin, (_req, res) => {
+  res.json({ backups: listBackups() });
+});
+
+app.post('/api/admin/backup', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const backup = await createSqliteBackup(req.user!.id);
+    recordAuditLog({
+      actorUserId: req.user!.id,
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'admin.backup.create',
+      resourceType: 'backup',
+      resourceId: backup.id,
+      ipAddress: req.ip,
+      details: { sha256: backup.sha256, sizeBytes: backup.sizeBytes },
+    });
+    res.status(201).json({ backup });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Backup creation failed.' });
+  }
+});
+
+app.post('/api/admin/backup/:id/verify', requireAdmin, (req: AuthenticatedRequest, res) => {
+  try {
+    const result = verifyAndRestoreBackupToTemp(String(req.params.id));
+    recordAuditLog({
+      actorUserId: req.user!.id,
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'admin.backup.verify',
+      resourceType: 'backup',
+      resourceId: String(req.params.id),
+      ipAddress: req.ip,
+      status: result.ok ? 'success' : 'failed',
+      details: result as unknown as Record<string, unknown>,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Backup verification failed.';
+    res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+  }
+});
+
+app.post('/api/admin/retention/purge', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const purged = purgeRetentionData();
+  recordAuditLog({
+    actorUserId: req.user!.id,
+    actorEmail: req.user!.email,
+    actorRole: req.user!.role,
+    action: 'admin.retention.purge',
+    resourceType: 'database',
+    ipAddress: req.ip,
+    details: purged as unknown as Record<string, unknown>,
+  });
+  res.json({ ok: true, purged });
 });
 
 app.use('/api', (_req, res) => {
@@ -2274,6 +2438,13 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
+    app.use('/assets', (req, res, next) => {
+      if (/^\/index-[^/]+\.(?:js|css)$/i.test(req.path)) {
+        res.status(404).type('text/plain').send('Stale production bundle asset requested in dev mode');
+        return;
+      }
+      next();
+    });
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -2293,19 +2464,28 @@ async function startServer() {
         index: false,
         setHeaders(res, filePath) {
           if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
-            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
             res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },
       })
     );
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/src/') ||
+        req.path.startsWith('/node_modules/') ||
+        /\.(?:js|mjs|css|map|json|png|jpg|jpeg|gif|webp|svg|ico|woff2?|webmanifest|txt|xml)$/i.test(req.path)
+      ) {
+        res.status(404).type('text/plain').send('Asset not found');
+        return;
+      }
       if (!fs.existsSync(indexHtmlPath)) {
         res.status(503).send('Zapp AI frontend bundle not built. Run "npm run build" before starting production.');
         return;
       }
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(indexHtmlPath);
     });
   }

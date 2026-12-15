@@ -2,6 +2,7 @@ import { Check, Copy } from 'lucide-react';
 import { memo, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { FollowUpActionsBlock, RichVisualBlock } from './RichVisualBlock';
 
 function isSafeUrl(url?: string): boolean {
   if (!url) return false;
@@ -48,7 +49,19 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export const MarkdownRenderer = memo(function MarkdownRenderer({ content }: { content: string }) {
+export interface MarkdownRendererProps {
+  content: string;
+  isStreaming?: boolean;
+  onFollowUpPrompt?: (prompt: string) => void;
+  onAddVisualTasks?: (steps: Array<{ title: string; owner?: string; timeframe?: string }>) => Promise<void> | void;
+}
+
+export const MarkdownRenderer = memo(function MarkdownRenderer({
+  content,
+  isStreaming = false,
+  onFollowUpPrompt,
+  onAddVisualTasks,
+}: MarkdownRendererProps) {
   return (
     <div className="zapp-prose text-zinc-800 dark:text-zinc-200">
       <ReactMarkdown
@@ -65,11 +78,33 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ content }: { co
             );
           },
           code: ({ className, children, ...props }) => {
-            const match = /language-(\w+)/.exec(className || '');
+            const match = /language-([\w-]+)/.exec(className || '');
+            const lang = (match?.[1] || '').toLowerCase();
             const rawText = String(children ?? '').replace(/\n$/, '');
             const isBlock = Boolean(match) || rawText.includes('\n');
+
+            if (lang === 'zapp-visual') {
+              return (
+                <RichVisualBlock
+                  rawJson={rawText}
+                  isStreaming={isStreaming}
+                  onAddVisualTasks={onAddVisualTasks}
+                />
+              );
+            }
+
+            if (lang === 'zapp-actions') {
+              return (
+                <FollowUpActionsBlock
+                  rawJson={rawText}
+                  isStreaming={isStreaming}
+                  onSelectPrompt={onFollowUpPrompt}
+                />
+              );
+            }
+
             if (isBlock) {
-              return <CodeBlock language={match ? match[1] : ''} code={rawText} />;
+              return <CodeBlock language={lang} code={rawText} />;
             }
             return (
               <code

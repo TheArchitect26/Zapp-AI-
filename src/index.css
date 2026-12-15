@@ -6,11 +6,65 @@
     --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Brand Accent (#1F6FFF) */
+    --zapp-brand: #1f6fff;
+    --zapp-brand-hover: #145ce0;
+    --zapp-brand-tint: rgba(31, 111, 255, 0.12);
+    --zapp-brand-ring: rgba(31, 111, 255, 0.32);
+
+    /* Light Theme Semantic Surface & Text Tokens (>= 4.5:1 contrast) */
+    --zapp-bg-canvas: #f8fafc;
+    --zapp-bg-surface: #ffffff;
+    --zapp-bg-elevated: #f1f5f9;
+    --zapp-bg-sheet: #ffffff;
+    --zapp-border: #e2e8f0;
+    --zapp-border-strong: #cbd5e1;
+    --zapp-text-primary: #0f172a;
+    --zapp-text-secondary: #475569;
+    --zapp-text-muted: #64748b;
+
+    /* Spacing Grid & Radii */
+    --zapp-space-1: 4px;
+    --zapp-space-2: 8px;
+    --zapp-space-3: 12px;
+    --zapp-space-4: 16px;
+    --zapp-space-5: 20px;
+    --zapp-space-6: 24px;
+    --zapp-radius-md: 12px;
+    --zapp-radius-lg: 16px;
+    --zapp-radius-sheet: 24px;
+
+    /* Typography Scale */
+    --zapp-text-body: 0.9375rem; /* 15px */
+    --zapp-text-secondary-size: 0.8125rem; /* 13px */
+    --zapp-ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --zapp-duration: 180ms;
+  }
+
+  .dark {
+    --zapp-brand: #1f6fff;
+    --zapp-brand-hover: #3b82ff;
+    --zapp-brand-tint: rgba(31, 111, 255, 0.16);
+    --zapp-brand-ring: rgba(31, 111, 255, 0.4);
+
+    /* Dark Theme Semantic Surface & Text Tokens (>= 4.5:1 contrast) */
+    --zapp-bg-canvas: #09090b;
+    --zapp-bg-surface: #111115;
+    --zapp-bg-elevated: #18181f;
+    --zapp-bg-sheet: #131318;
+    --zapp-border: #27272f;
+    --zapp-border-strong: #3f3f4a;
+    --zapp-text-primary: #f4f4f6;
+    --zapp-text-secondary: #b4b4c0;
+    --zapp-text-muted: #9494a3;
   }
 
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    background-color: var(--zapp-bg-canvas);
+    color: var(--zapp-text-primary);
   }
 
   h1, h2, h3, h4, .font-display {
@@ -24,6 +78,22 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* Clean custom scrollbars */

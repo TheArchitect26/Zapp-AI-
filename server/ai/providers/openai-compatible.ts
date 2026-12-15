@@ -1,13 +1,18 @@
-import type { ProviderId } from '../../types.ts';
+import type { ProviderConfig, ProviderId } from '../../types.ts';
 import { readStoredDocumentBuffer } from '../../documents.ts';
+import { getEffectiveCircuitState } from '../health.ts';
 import { estimateTokens, isProviderKeyConfigured, sanitizeErrorMessage, validateExternalProviderUrl } from '../registry.ts';
+import { markOpenRouterModelDeprecated } from './openrouter-discovery.ts';
 import {
   ProviderNotConfiguredError,
   ProviderRateLimitError,
   ProviderUnavailableError,
   type AIProviderAdapter,
   type AttachedDocumentRow,
+  type ModalityType,
   type NormalizedChatRequest,
+  type ProviderGenerateResult,
+  type ProviderHealthCheckResult,
   type ProviderStreamResult,
 } from '../types.ts';
 
@@ -28,12 +33,87 @@ export function createOpenAICompatibleProvider(providerId: ProviderId): AIProvid
     id: providerId,
     supportsStreaming: true,
 
-    checkAvailability(provider) {
+    checkAvailability(provider: ProviderConfig) {
       return (
         Boolean(provider.is_enabled) &&
         isProviderKeyConfigured(provider.env_var_name) &&
         Boolean(provider.base_url && provider.base_url.trim())
       );
+    },
+
+    supportsModality(modality: ModalityType) {
+      if (modality === 'image') {
+        return providerId === 'openai' || providerId === 'foundry' || providerId === 'openrouter';
+      }
+      return modality === 'text' || modality === 'streaming';
+    },
+
+    async healthCheck(provider: ProviderConfig): Promise<ProviderHealthCheckResult> {
+      const configured =
+        isProviderKeyConfigured(provider.env_var_name) &&
+        Boolean(provider.base_url && provider.base_url.trim());
+      const circuitState = getEffectiveCircuitState(providerId);
+      if (!configured || !provider.is_enabled) {
+        return {
+          providerId,
+          configured,
+          enabled: Boolean(provider.is_enabled),
+          reachable: false,
+          circuitState,
+          detail: configured ? 'Disabled by admin configuration.' : `${provider.env_var_name} is not configured.`,
+        };
+      }
+      const start = Date.now();
+      try {
+        const baseUrl = validateExternalProviderUrl(provider.base_url);
+        const apiKey = (process.env[provider.env_var_name] || '').trim();
+        const modelsUrl = baseUrl.includes('/chat/completions')
+          ? baseUrl.replace(/\/chat\/completions.*/, '/models')
+          : `${baseUrl}/models`;
+        const res = await fetch(modelsUrl, {
+          method: 'GET',
+          headers:
+            providerId === 'foundry'
+              ? { 'api-key': apiKey, Authorization: `Bearer ${apiKey}` }
+              : { Authorization: `Bearer ${apiKey}` },
+          redirect: 'error',
+          signal: AbortSignal.timeout(5000),
+        });
+        return {
+          providerId,
+          configured,
+          enabled: true,
+          reachable: res.ok,
+          circuitState,
+          latencyMs: Date.now() - start,
+          detail: res.ok ? 'Reachable' : `HTTP ${res.status}`,
+        };
+      } catch (err) {
+        return {
+          providerId,
+          configured,
+          enabled: true,
+          reachable: false,
+          circuitState,
+          latencyMs: Date.now() - start,
+          detail: sanitizeErrorMessage(err),
+        };
+      }
+    },
+
+    async generate(request: NormalizedChatRequest): Promise<ProviderGenerateResult> {
+      const startedAt = Date.now();
+      const res = await this.generateStream(request, () => {});
+      return {
+        ...res,
+        latencyMs: Date.now() - startedAt,
+        providerId,
+        model: request.model,
+      };
+    },
+
+    generateStream(request: NormalizedChatRequest, onChunk: (text: string) => void): Promise<ProviderStreamResult> {
+      return this.streamChat(request, onChunk);
     },
 
     async streamChat(request: NormalizedChatRequest, onChunk: (text: string) => void): Promise<ProviderStreamResult> {
@@ -127,6 +207,12 @@ export function createOpenAICompatibleProvider(providerId: ProviderId): AIProvid
         if (!res.ok) {
           const errText = sanitizeErrorMessage(await res.text());
           const lowerErr = errText.toLowerCase();
+          if (
+            providerId === 'openrouter' &&
+            (res.status === 404 || lowerErr.includes('not found') || lowerErr.includes('deprecated'))
+          ) {
+            markOpenRouterModelDeprecated(request.model);
+          }
           const isHardQuota =
             res.status === 402 ||
             lowerErr.includes('insufficient') ||
@@ -144,7 +230,7 @@ export function createOpenAICompatibleProvider(providerId: ProviderId): AIProvid
             }
             throw new ProviderUnavailableError(providerId, `${providerId} HTTP ${res.status}: ${errText}`, res.status);
           }
-          await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+          await new Promise((resolve) => setTimeout(resolve, 600 * Math.pow(2, attempt - 1)));
           continue;
         }
         response = res;
@@ -193,8 +279,19 @@ export function createOpenAICompatibleProvider(providerId: ProviderId): AIProvid
             if (parsed?.error?.message) {
               const code = Number(parsed.error.code || 500);
               const errMsg = sanitizeErrorMessage(parsed.error.message);
-              if (code === 429 || code === 402) {
-                throw new ProviderRateLimitError(providerId, `${providerId} HTTP ${code}: ${errMsg}`, code, code === 402);
+              const lowerStreamErr = errMsg.toLowerCase();
+              const isHardStreamQuota =
+                code === 402 ||
+                lowerStreamErr.includes('insufficient') ||
+                lowerStreamErr.includes('quota') ||
+                lowerStreamErr.includes('credit');
+              if (code === 429 || code === 402 || isHardStreamQuota) {
+                throw new ProviderRateLimitError(
+                  providerId,
+                  `${providerId} HTTP ${code}: ${errMsg}`,
+                  code,
+                  isHardStreamQuota
+                );
               }
               throw new ProviderUnavailableError(providerId, `${providerId} stream error: ${errMsg}`, code);
             }

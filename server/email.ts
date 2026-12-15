@@ -44,7 +44,7 @@ export async function sendPasswordResetEmail(params: {
   const status = getEmailDeliveryStatus();
   if (!status.configured) return false;
 
-  const from = cleanEnv('EMAIL_FROM') || 'Zapp AI <no-reply@zappai.co.za>';
+  const from = cleanEnv('EMAIL_FROM') || 'Zapp AI <no-reply@zappops.co.za>';
   const subject = 'Reset your Zapp AI password';
   const safeName = escapeHtml(params.fullName || 'there');
   const safeCode = escapeHtml(params.resetCode);

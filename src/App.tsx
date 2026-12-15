@@ -9,6 +9,7 @@ import { SettingsView } from './components/SettingsView';
 import { Sidebar, type WorkspaceSection } from './components/Sidebar';
 import { SubscriptionView } from './components/SubscriptionView';
 import { ToolsView } from './components/ToolsView';
+import { WorkspacesView } from './components/WorkspacesView';
 import { api } from './lib/api';
 import {
   deleteConversationFromCloud,
@@ -24,11 +25,14 @@ import {
 } from './lib/cloudSync';
 import { auth } from './lib/firebase';
 import type {
+  AgentDefinition,
+  AgentWorkspace,
   ChatMessage,
   ConversationItem,
   CreditSummary,
   MemoryItem,
   ModelPresetInfo,
+  OrchestrationMode,
   PresetId,
   ProjectItem,
   SafeUser,
@@ -66,6 +70,10 @@ export default function App() {
   const [activeProject, setActiveProject] = useState<ProjectItem | null>(null);
   const [activeTool, setActiveTool] = useState<ToolDefinition | null>(null);
   const [selectedPreset, setSelectedPreset] = useState<PresetId>('zapp-fast');
+  const [workspaces, setWorkspaces] = useState<AgentWorkspace[]>([]);
+  const [agents, setAgents] = useState<AgentDefinition[]>([]);
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('ws-general-intelligence');
+  const [selectedOrchestrationMode, setSelectedOrchestrationMode] = useState<OrchestrationMode>('auto');
   const [draftPrompt, setDraftPrompt] = useState('');
 
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -93,11 +101,12 @@ export default function App() {
   }, [user]);
 
   const loadWorkspaceData = useCallback(async () => {
-    const [modelsRes, convsRes, projectsRes, memRes] = await Promise.all([
+    const [modelsRes, convsRes, projectsRes, memRes, wsRes] = await Promise.all([
       api.getModelsAndTools(),
       api.getConversations({ q: searchQuery, archived: showArchived }),
       api.getProjects(),
       api.getMemories(),
+      api.getWorkspaces().catch(() => ({ workspaces: [] as AgentWorkspace[], agents: [] as AgentDefinition[] })),
     ]);
 
     setPresets(modelsRes.presets);
@@ -107,9 +116,17 @@ export default function App() {
     setConversations(convsRes.conversations);
     setProjects(projectsRes.projects);
     setMemories(memRes.memories);
+    if (wsRes.workspaces.length > 0) setWorkspaces(wsRes.workspaces);
+    if (wsRes.agents.length > 0) setAgents(wsRes.agents);
     if (memRes.personaProfile) setPersonaProfile(memRes.personaProfile);
     return { convs: convsRes.conversations, projects: projectsRes.projects, memories: memRes.memories };
   }, [searchQuery, showArchived]);
+
+  const refreshWorkspaces = useCallback(async () => {
+    const wsRes = await api.getWorkspaces();
+    setWorkspaces(wsRes.workspaces);
+    setAgents(wsRes.agents);
+  }, []);
 
   useEffect(() => {
     api
@@ -231,12 +248,16 @@ export default function App() {
     setActiveConversation(null);
     setActiveProject(null);
     setActiveTool(null);
+    const currentWs = workspaces.find((w) => w.id === selectedWorkspaceId);
+    setSelectedOrchestrationMode(currentWs?.defaultMode || 'auto');
     setActiveSection('chat');
   };
 
   const handleSelectConversation = (conv: ConversationItem) => {
     setActiveConversation(conv);
     setSelectedPreset(conv.preset || 'zapp-fast');
+    setSelectedWorkspaceId(conv.workspace_id || 'ws-general-intelligence');
+    setSelectedOrchestrationMode(conv.orchestration_mode || 'auto');
     setActiveProject(conv.project_id ? projects.find((p) => p.id === conv.project_id) || null : null);
     setActiveTool(conv.tool_id ? tools.find((t) => t.id === conv.tool_id) || null : null);
     setActiveSection('chat');
@@ -253,7 +274,10 @@ export default function App() {
     setActiveConversation(null);
     setActiveProject(null);
     setActiveTool(tool);
-    setSelectedPreset(tool.recommendedPreset);
+    const recommendedInfo = presets.find((p) => p.preset_id === tool.recommendedPreset);
+    setSelectedPreset(
+      recommendedInfo && recommendedInfo.plan_allowed === false ? 'zapp-fast' : tool.recommendedPreset
+    );
     if (prompt) setDraftPrompt(prompt);
     setActiveSection('chat');
   };
@@ -364,6 +388,33 @@ export default function App() {
           activeTool={activeTool}
           selectedPreset={selectedPreset}
           onChangePreset={setSelectedPreset}
+          workspaces={workspaces}
+          agents={agents}
+          selectedWorkspaceId={selectedWorkspaceId}
+          selectedOrchestrationMode={selectedOrchestrationMode}
+          onChangeWorkspace={(ws) => {
+            setSelectedWorkspaceId(ws.id);
+            setSelectedOrchestrationMode(ws.defaultMode);
+            if (activeConversation) {
+              void api
+                .updateConversation(activeConversation.id, {
+                  workspace_id: ws.id,
+                  orchestration_mode: ws.defaultMode,
+                })
+                .then(() => handleRefreshConversations(activeConversation.id))
+                .catch(() => {});
+            }
+          }}
+          onChangeOrchestrationMode={(mode) => {
+            setSelectedOrchestrationMode(mode);
+            if (activeConversation) {
+              void api
+                .updateConversation(activeConversation.id, { orchestration_mode: mode })
+                .then(() => handleRefreshConversations(activeConversation.id))
+                .catch(() => {});
+            }
+          }}
+          onRefreshWorkspaces={refreshWorkspaces}
           draftPrompt={draftPrompt}
           onClearDraftPrompt={() => setDraftPrompt('')}
           onConversationCreatedOrUpdated={async (convId) => {
@@ -385,6 +436,12 @@ export default function App() {
           }}
           onOpenBilling={() => setActiveSection('billing')}
           onCreditsUpdated={handleUpdateCreditsSummary}
+        />
+      )}
+
+      {activeSection === 'workspaces' && (
+        <WorkspacesView
+          onOpenMobileMenu={() => setMobileMenuOpen((v) => !v)}
         />
       )}
 
@@ -460,6 +517,10 @@ export default function App() {
             setPresets(res.presets);
             setWebResearchEnabled(res.features.webResearch);
             setMemoryFeatureEnabled(res.features.memory);
+          }}
+          onRefreshUser={async () => {
+            const res = await api.me();
+            setUser(res.user);
           }}
         />
       )}

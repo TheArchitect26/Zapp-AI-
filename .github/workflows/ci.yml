@@ -19,16 +19,34 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
+      - name: Setup Bun for lockfile audit
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Install dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Security secret scan, dependency triage gate & SBOM
+        run: node scripts/security-audit-ci.mjs
 
       - name: TypeScript typecheck
         run: npm run lint
 
+      - name: Run full security, isolation, orchestration, and regression tests
+        run: npx tsx --test tests/*.test.ts
+
       - name: Production Vite build
         run: npm run build
 
-      - name: Validate Docker Compose & image build
+      - name: Validate Docker Compose & isolated sandbox worker images
         run: |
           docker compose config --quiet
           docker build -t zapp-ai:ci .
+          docker build -t zapp-sandbox-worker:ci -f sandbox-worker/Dockerfile .
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zapp-ai-sbom-cdx
+          path: artifacts/sbom.cdx.json

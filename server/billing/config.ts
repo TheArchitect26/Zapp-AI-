@@ -1,4 +1,5 @@
 import { calculateModelCostUsd, estimateTokens, type RequestClassification } from '../ai-engine.ts';
+import { classifyRequest } from '../ai/classifier.ts';
 import { db, getSetting } from '../db.ts';
 import {
   normalizePlanTier,
@@ -236,19 +237,33 @@ const TASK_USER_LABELS: Record<BillingTaskCategory, string> = {
 };
 
 export function classifyBillingTask(params: {
-  classification: RequestClassification;
-  promptText: string;
+  classification?: RequestClassification;
+  promptText?: string;
   toolId?: string | null;
-  attachmentCount: number;
-  totalDocChars: number;
+  attachmentCount?: number;
+  totalDocChars?: number;
 }): { taskCategory: BillingTaskCategory; userVisibleLabel: string } {
-  const lower = params.promptText.toLowerCase();
-  const c = params.classification;
+  const promptText = String(params.promptText || '');
+  const lower = promptText.toLowerCase();
+  const totalDocChars = Number(params.totalDocChars || 0);
+  const attachmentCount = Number(params.attachmentCount || 0);
+  const c: RequestClassification = params.classification || {
+    taskType: 'conversational',
+    complexity: 'low',
+    latencySensitivity: 'normal',
+    requiresVision: false,
+    requiresBinaryDocuments: false,
+    requiresTextDocuments: false,
+    requiresWebSearch: false,
+    estimatedInputTokens: Math.max(100, Math.ceil(promptText.length / 4)),
+    expectedOutputTokens: 240,
+    signals: [],
+  };
 
   if (c.requiresVision || c.taskType === 'vision') {
     return { taskCategory: 'vision', userVisibleLabel: TASK_USER_LABELS.vision };
   }
-  if (c.requiresBinaryDocuments || c.taskType === 'document_analysis' || params.totalDocChars > 6000 || params.attachmentCount > 0) {
+  if (c.requiresBinaryDocuments || c.taskType === 'document_analysis' || totalDocChars > 6000 || attachmentCount > 0) {
     return { taskCategory: 'document_analysis', userVisibleLabel: TASK_USER_LABELS.document_analysis };
   }
   if (c.requiresWebSearch || c.taskType === 'research') {
@@ -268,7 +283,7 @@ export function classifyBillingTask(params: {
   if (/(rewrite|rephrase|proofread|improve tone|edit this|polish|draft email|cover letter)/.test(lower)) {
     return { taskCategory: 'rewrite', userVisibleLabel: TASK_USER_LABELS.rewrite };
   }
-  if (c.estimatedInputTokens <= 450 && params.promptText.length < 180 && c.complexity === 'low') {
+  if (c.estimatedInputTokens <= 450 && promptText.length < 180 && c.complexity === 'low') {
     return { taskCategory: 'simple_question', userVisibleLabel: TASK_USER_LABELS.simple_question };
   }
   return { taskCategory: 'conversational', userVisibleLabel: TASK_USER_LABELS.conversational };
@@ -285,15 +300,22 @@ export function getCurrentMonthAiSpendZar(): number {
 }
 
 export function estimateRequestCredits(params: {
-  plan: SubscriptionPlanRecord;
-  presetId: PresetId;
-  classification: RequestClassification;
-  promptText: string;
+  plan?: SubscriptionPlanRecord | null;
+  presetId?: PresetId;
+  classification?: RequestClassification;
+  promptText?: string;
   toolId?: string | null;
-  attachmentCount: number;
-  totalDocChars: number;
-  hasVisionAttachment: boolean;
-  hasBinaryDocument: boolean;
+  attachmentCount?: number;
+  totalDocChars?: number;
+  hasVisionAttachment?: boolean;
+  hasBinaryDocument?: boolean;
+  isAdmin?: boolean;
+  orchestration?: {
+    mode?: string;
+    reviewMode?: string;
+    maxAgents?: number;
+    complexity?: string;
+  };
 }): {
   taskCategory: BillingTaskCategory;
   userVisibleLabel: string;
@@ -304,21 +326,53 @@ export function estimateRequestCredits(params: {
   blockedByProtectionReason?: string;
 } {
   const cfg = getBillingConfig();
+  const promptText = String(params.promptText || '');
+  const totalDocChars = Number(params.totalDocChars || 0);
+  const presetId: PresetId = params.presetId || 'zapp-reason';
+  const classification = params.classification || classifyRequest({
+    presetId,
+    userMessage: promptText,
+    history: [],
+    systemInstruction: '',
+    attachments: [],
+    webResearchRequested: false,
+    toolId: params.toolId || null,
+  });
+  const plan: SubscriptionPlanRecord = params.plan || {
+    id: 'pro',
+    name: 'Pro',
+    tagline: 'Pro plan',
+    monthly_price_zar: 0,
+    monthly_credits: 10000,
+    ai_cost_target_zar: 0,
+    features: [],
+    allowed_presets: ['zapp-fast', 'zapp-reason', 'zapp-research', 'zapp-vision'],
+    allow_vision: true,
+    allow_heavy_docs: true,
+    allow_complex_reasoning: true,
+    max_credits_per_request: 200,
+    daily_request_limit: 500,
+    is_recommended: false,
+    is_active: true,
+    sort_order: 4,
+    updated_at: '',
+  };
+
   const { taskCategory, userVisibleLabel } = classifyBillingTask({
-    classification: params.classification,
-    promptText: params.promptText,
-    toolId: params.toolId,
-    attachmentCount: params.attachmentCount,
-    totalDocChars: params.totalDocChars,
+    classification,
+    promptText,
+    toolId: params.toolId || null,
+    attachmentCount: params.attachmentCount || 0,
+    totalDocChars,
   });
 
   const isExpensiveTask =
     taskCategory === 'complex_reasoning' ||
     taskCategory === 'vision' ||
     taskCategory === 'document_analysis' ||
-    params.presetId === 'zapp-reason' ||
-    params.presetId === 'zapp-vision' ||
-    params.totalDocChars > 24000;
+    presetId === 'zapp-reason' ||
+    presetId === 'zapp-vision' ||
+    totalDocChars > 24000;
 
   // Global monthly AI spend safety circuit breaker
   const monthSpendZar = getCurrentMonthAiSpendZar();
@@ -335,7 +389,7 @@ export function estimateRequestCredits(params: {
   }
 
   // Emergency expensive operations throttle (keeps basic chat running)
-  if (cfg.emergencyRestrictExpensive && isExpensiveTask) {
+  if (cfg.emergencyRestrictExpensive && isExpensiveTask && !params.isAdmin) {
     return {
       taskCategory,
       userVisibleLabel,
@@ -347,59 +401,90 @@ export function estimateRequestCredits(params: {
     };
   }
 
-  // Plan capability entitlements (Free & Starter restrictions)
-  if (!params.plan.allowed_presets.includes(params.presetId)) {
-    return {
-      taskCategory,
-      userVisibleLabel,
-      estimatedCredits: 0,
-      estimatedCostUsd: 0,
-      estimatedCostZar: 0,
-      blockedByPlanReason: `${params.plan.name} plan supports standard presets. Upgrade to Plus or Pro for full access to this mode, or switch back to Zapp Fast.`,
-    };
-  }
-  if ((params.hasVisionAttachment || taskCategory === 'vision') && !params.plan.allow_vision) {
-    return {
-      taskCategory,
-      userVisibleLabel,
-      estimatedCredits: 0,
-      estimatedCostUsd: 0,
-      estimatedCostZar: 0,
-      blockedByPlanReason: `Image understanding is available on Zapp Plus and Zapp Pro plans. Upgrade to unlock visual analysis.`,
-    };
-  }
-  if ((params.hasBinaryDocument || params.totalDocChars > 18000) && !params.plan.allow_heavy_docs) {
-    return {
-      taskCategory,
-      userVisibleLabel,
-      estimatedCredits: 0,
-      estimatedCostUsd: 0,
-      estimatedCostZar: 0,
-      blockedByPlanReason: `Large document & PDF analysis requires Zapp Plus or Zapp Pro. Upgrade your plan or send a shorter text excerpt.`,
-    };
-  }
-  if (taskCategory === 'complex_reasoning' && !params.plan.allow_complex_reasoning && params.presetId === 'zapp-reason') {
-    return {
-      taskCategory,
-      userVisibleLabel,
-      estimatedCredits: 0,
-      estimatedCostUsd: 0,
-      estimatedCostZar: 0,
-      blockedByPlanReason: `Deep complex reasoning is included in Zapp Plus and Zapp Pro plans.`,
-    };
+  // Plan capability entitlements (Free & Starter restrictions; administrators retain full access)
+  if (!params.isAdmin) {
+    if (!plan.allowed_presets.includes(presetId)) {
+      return {
+        taskCategory,
+        userVisibleLabel,
+        estimatedCredits: 0,
+        estimatedCostUsd: 0,
+        estimatedCostZar: 0,
+        blockedByPlanReason: `${plan.name} plan supports standard presets. Upgrade to Plus or Pro for full access to this mode, or switch back to Zapp Fast.`,
+      };
+    }
+    if ((params.hasVisionAttachment || taskCategory === 'vision') && !plan.allow_vision) {
+      return {
+        taskCategory,
+        userVisibleLabel,
+        estimatedCredits: 0,
+        estimatedCostUsd: 0,
+        estimatedCostZar: 0,
+        blockedByPlanReason: `Image understanding is available on Zapp Plus and Zapp Pro plans. Upgrade to unlock visual analysis.`,
+      };
+    }
+    if ((params.hasBinaryDocument || (params.totalDocChars || 0) > 18000) && !plan.allow_heavy_docs) {
+      return {
+        taskCategory,
+        userVisibleLabel,
+        estimatedCredits: 0,
+        estimatedCostUsd: 0,
+        estimatedCostZar: 0,
+        blockedByPlanReason: `Large document & PDF analysis requires Zapp Plus or Zapp Pro. Upgrade your plan or send a shorter text excerpt.`,
+      };
+    }
+    if (taskCategory === 'complex_reasoning' && !plan.allow_complex_reasoning && presetId === 'zapp-reason') {
+      return {
+        taskCategory,
+        userVisibleLabel,
+        estimatedCredits: 0,
+        estimatedCostUsd: 0,
+        estimatedCostZar: 0,
+        blockedByPlanReason: `Deep complex reasoning is included in Zapp Plus and Zapp Pro plans.`,
+      };
+    }
   }
 
   // Estimate baseline USD cost using internal token expectations without exposing model details
-  const inTokens = Math.max(120, params.classification.estimatedInputTokens);
-  const outTokens = Math.max(180, params.classification.expectedOutputTokens);
+  const inTokens = Math.max(120, classification.estimatedInputTokens);
+  const outTokens = Math.max(180, classification.expectedOutputTokens);
 
   // Conservative reservation pricing ceiling so fast chat is cheap while deep reasoning reserves enough
   const rateInPer1M = taskCategory === 'complex_reasoning' || taskCategory === 'vision' ? 0.25 : 0.12;
   const rateOutPer1M = taskCategory === 'complex_reasoning' || taskCategory === 'vision' ? 1.0 : 0.45;
   const mediaSurchargeUsd = (params.hasVisionAttachment ? 0.0005 : 0) + (params.hasBinaryDocument ? 0.0006 : 0);
 
+  const orch = params.orchestration;
+  const orchMode = orch?.mode || 'auto';
+  const orchComplexity = orch?.complexity || 'medium';
+  const orchReviewMode = orch?.reviewMode || 'none';
+  const maxAgents = Number.isFinite(Number(orch?.maxAgents)) ? Number(orch?.maxAgents) : 2;
+
+  const isLikelyMultiAgent =
+    Boolean(orch) &&
+    (orchMode === 'parallel' ||
+      orchMode === 'sequential' ||
+      orchMode === 'consensus' ||
+      (orchMode === 'auto' && orchComplexity === 'high') ||
+      (orchReviewMode !== 'none' && orchComplexity === 'high'));
+  const orchestrationScale = isLikelyMultiAgent
+    ? Math.min(
+        3.2,
+        1 +
+          Math.max(1, Math.min(4, maxAgents) - 1) * 0.45 +
+          (orchReviewMode === 'multiple' || orchReviewMode === 'hybrid'
+            ? 0.55
+            : orchReviewMode !== 'none'
+            ? 0.3
+            : 0)
+      )
+    : 1.0;
+
   const estimatedCostUsd = Number(
-    ((inTokens / 1_000_000) * rateInPer1M + (outTokens / 1_000_000) * rateOutPer1M + mediaSurchargeUsd).toFixed(6)
+    (
+      ((inTokens / 1_000_000) * rateInPer1M + (outTokens / 1_000_000) * rateOutPer1M + mediaSurchargeUsd) *
+      orchestrationScale
+    ).toFixed(6)
   );
   const estimatedCostZar = Number((estimatedCostUsd * cfg.usdToZarRate).toFixed(4));
 
@@ -425,8 +510,12 @@ export function estimateRequestCredits(params: {
       : taskCategory === 'summary' || taskCategory === 'coding' || taskCategory === 'research'
       ? 3
       : 5;
+  const scaledMinFloor = isLikelyMultiAgent ? Math.max(minFloor + 2, Math.ceil(minFloor * Math.min(2.2, orchestrationScale))) : minFloor;
 
-  const estimatedCredits = Math.max(minFloor, Math.min(params.plan.max_credits_per_request, Math.ceil(rawCredits)));
+  const estimatedCredits = Math.max(
+    Math.min(plan.max_credits_per_request, scaledMinFloor),
+    Math.min(plan.max_credits_per_request, Math.ceil(rawCredits))
+  );
 
   return {
     taskCategory,
@@ -447,6 +536,7 @@ export function calculateActualCredits(params: {
   hasVisionAttachment: boolean;
   hasBinaryDocument: boolean;
   reservedCap: number;
+  actualCostUsdOverride?: number;
 }): {
   actualCredits: number;
   actualCostUsd: number;
@@ -473,6 +563,10 @@ export function calculateActualCredits(params: {
       cfg.defaultCostFallbackUsd,
       calculateModelCostUsd(params.providerId, params.modelId, 400, estOutTokens)
     );
+  }
+
+  if (params.actualCostUsdOverride && params.actualCostUsdOverride > actualCostUsd) {
+    actualCostUsd = params.actualCostUsdOverride;
   }
 
   // Account for media overhead when provider usage doesn't isolate image tokens

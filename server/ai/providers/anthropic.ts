@@ -1,4 +1,6 @@
 import { readStoredDocumentBuffer } from '../../documents.ts';
+import type { ProviderConfig } from '../../types.ts';
+import { getEffectiveCircuitState } from '../health.ts';
 import { estimateTokens, isProviderKeyConfigured, sanitizeErrorMessage, validateExternalProviderUrl } from '../registry.ts';
 import {
   ProviderNotConfiguredError,
@@ -6,7 +8,10 @@ import {
   ProviderUnavailableError,
   type AIProviderAdapter,
   type AttachedDocumentRow,
+  type ModalityType,
   type NormalizedChatRequest,
+  type ProviderGenerateResult,
+  type ProviderHealthCheckResult,
   type ProviderStreamResult,
 } from '../types.ts';
 
@@ -26,8 +31,50 @@ export const anthropicProvider: AIProviderAdapter = {
   id: 'anthropic',
   supportsStreaming: true,
 
-  checkAvailability(provider) {
+  checkAvailability(provider: ProviderConfig) {
     return Boolean(provider.is_enabled) && isProviderKeyConfigured(provider.env_var_name);
+  },
+
+  supportsModality(modality: ModalityType) {
+    return modality === 'text' || modality === 'image' || modality === 'streaming';
+  },
+
+  async healthCheck(provider: ProviderConfig): Promise<ProviderHealthCheckResult> {
+    const configured = isProviderKeyConfigured(provider.env_var_name || 'ANTHROPIC_API_KEY');
+    const circuitState = getEffectiveCircuitState('anthropic');
+    if (!configured || !provider.is_enabled) {
+      return {
+        providerId: 'anthropic',
+        configured,
+        enabled: Boolean(provider.is_enabled),
+        reachable: false,
+        circuitState,
+        detail: configured ? 'Disabled by admin configuration.' : 'ANTHROPIC_API_KEY is not configured.',
+      };
+    }
+    return {
+      providerId: 'anthropic',
+      configured,
+      enabled: true,
+      reachable: circuitState !== 'open',
+      circuitState,
+      detail: 'Configured',
+    };
+  },
+
+  async generate(request: NormalizedChatRequest): Promise<ProviderGenerateResult> {
+    const startedAt = Date.now();
+    const res = await this.generateStream(request, () => {});
+    return {
+      ...res,
+      latencyMs: Date.now() - startedAt,
+      providerId: 'anthropic',
+      model: request.model,
+    };
+  },
+
+  generateStream(request: NormalizedChatRequest, onChunk: (text: string) => void): Promise<ProviderStreamResult> {
+    return this.streamChat(request, onChunk);
   },
 
   async streamChat(request: NormalizedChatRequest, onChunk: (text: string) => void): Promise<ProviderStreamResult> {

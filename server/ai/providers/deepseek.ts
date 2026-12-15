@@ -1,3 +1,4 @@
+import { getEffectiveCircuitState } from '../health.ts';
 import { estimateTokens, isProviderKeyConfigured, sanitizeErrorMessage, validateExternalProviderUrl } from '../registry.ts';
 import {
   ProviderNotConfiguredError,
@@ -5,7 +6,11 @@ import {
   ProviderUnavailableError,
   type AIProviderAdapter,
   type AttachedDocumentRow,
+  type ModalityType,
   type NormalizedChatRequest,
+  type ProviderConfig,
+  type ProviderGenerateResult,
+  type ProviderHealthCheckResult,
   type ProviderStreamResult,
 } from '../types.ts';
 
@@ -54,8 +59,72 @@ export const deepseekProvider: AIProviderAdapter = {
   id: 'deepseek',
   supportsStreaming: true,
 
-  checkAvailability(provider) {
+  checkAvailability(provider: ProviderConfig) {
     return Boolean(provider.is_enabled) && isProviderKeyConfigured(provider.env_var_name);
+  },
+
+  supportsModality(modality: ModalityType) {
+    return modality === 'text' || modality === 'streaming';
+  },
+
+  async healthCheck(provider: ProviderConfig): Promise<ProviderHealthCheckResult> {
+    const configured = isProviderKeyConfigured(provider.env_var_name || 'DEEPSEEK_API_KEY');
+    const circuitState = getEffectiveCircuitState('deepseek');
+    if (!configured || !provider.is_enabled) {
+      return {
+        providerId: 'deepseek',
+        configured,
+        enabled: Boolean(provider.is_enabled),
+        reachable: false,
+        circuitState,
+        detail: configured ? 'Disabled by admin configuration.' : 'DEEPSEEK_API_KEY is not configured.',
+      };
+    }
+    const start = Date.now();
+    try {
+      const baseUrl = validateExternalProviderUrl(provider.base_url || 'https://api.deepseek.com/v1');
+      const apiKey = (process.env[provider.env_var_name] || process.env.DEEPSEEK_API_KEY || '').trim();
+      const res = await fetch(`${baseUrl}/models`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      });
+      return {
+        providerId: 'deepseek',
+        configured,
+        enabled: true,
+        reachable: res.ok,
+        circuitState,
+        latencyMs: Date.now() - start,
+        detail: res.ok ? 'Reachable' : `HTTP ${res.status}`,
+      };
+    } catch (err) {
+      return {
+        providerId: 'deepseek',
+        configured,
+        enabled: true,
+        reachable: false,
+        circuitState,
+        latencyMs: Date.now() - start,
+        detail: sanitizeErrorMessage(err),
+      };
+    }
+  },
+
+  async generate(request: NormalizedChatRequest): Promise<ProviderGenerateResult> {
+    const startedAt = Date.now();
+    const res = await this.generateStream(request, () => {});
+    return {
+      ...res,
+      latencyMs: Date.now() - startedAt,
+      providerId: 'deepseek',
+      model: request.model,
+    };
+  },
+
+  generateStream(request: NormalizedChatRequest, onChunk: (text: string) => void): Promise<ProviderStreamResult> {
+    return this.streamChat(request, onChunk);
   },
 
   async streamChat(request: NormalizedChatRequest, onChunk: (text: string) => void): Promise<ProviderStreamResult> {

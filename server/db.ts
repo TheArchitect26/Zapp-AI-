@@ -5,21 +5,52 @@ import path from 'path';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 
+const WORKSPACE_ARTIFACTS_DIR = path.resolve(DATA_DIR, 'workspace-artifacts');
+
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
+if (!fs.existsSync(WORKSPACE_ARTIFACTS_DIR)) {
+  fs.mkdirSync(WORKSPACE_ARTIFACTS_DIR, { recursive: true });
+}
 
 export const dbPath = path.resolve(DATA_DIR, 'zapp.db');
 export const uploadsRootDir = UPLOADS_DIR;
+export const workspaceArtifactsRootDir = WORKSPACE_ARTIFACTS_DIR;
 
 export const db = new Database(dbPath);
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
+export function enforceStrictDataPermissions(): void {
+  const dirs = [DATA_DIR, UPLOADS_DIR, WORKSPACE_ARTIFACTS_DIR, path.resolve(DATA_DIR, 'backups')];
+  for (const dir of dirs) {
+    try {
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      }
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // ignore on non-POSIX filesystems
+    }
+  }
+  const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, path.resolve(DATA_DIR, '.vault_key')];
+  for (const file of dbFiles) {
+    try {
+      if (fs.existsSync(file)) {
+        fs.chmodSync(file, 0o600);
+      }
+    } catch {
+      // ignore on non-POSIX filesystems
+    }
+  }
+}
+
 export function initDatabase(): void {
+  enforceStrictDataPermissions();
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -81,6 +112,14 @@ export function initDatabase(): void {
     });
     migrateUsers();
     db.pragma('foreign_keys = ON');
+  }
+
+  const userCols = db
+    .prepare(`PRAGMA table_info(users)`)
+    .all() as Array<{ name: string }>;
+  const userColSet = new Set(userCols.map((c) => c.name));
+  if (!userColSet.has('beta_access')) {
+    db.exec(`ALTER TABLE users ADD COLUMN beta_access INTEGER NOT NULL DEFAULT 0;`);
   }
 
   db.exec(`
@@ -392,6 +431,381 @@ export function initDatabase(): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS project_tasks (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+      conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'done')),
+      owner_label TEXT,
+      due_date TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      completed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS conversation_summaries (
+      conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      summary TEXT NOT NULL DEFAULT '',
+      summarized_message_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS integration_hooks (
+      id TEXT PRIMARY KEY,
+      hook_key TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      target_url TEXT NOT NULL DEFAULT '',
+      auth_header_name TEXT NOT NULL DEFAULT 'Authorization',
+      env_secret_name TEXT NOT NULL DEFAULT '',
+      signing_secret_env TEXT NOT NULL DEFAULT '',
+      allowed_roles_json TEXT NOT NULL DEFAULT '["admin"]',
+      requires_consent INTEGER NOT NULL DEFAULT 1,
+      is_enabled INTEGER NOT NULL DEFAULT 0,
+      timeout_ms INTEGER NOT NULL DEFAULT 8000,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS webhook_endpoints (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      events_json TEXT NOT NULL DEFAULT '["integration.invoked"]',
+      secret_env_var TEXT NOT NULL DEFAULT 'MCY_WEBHOOK_SECRET',
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      last_status INTEGER,
+      last_triggered_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_audit_logs (
+      id TEXT PRIMARY KEY,
+      actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      actor_email TEXT NOT NULL DEFAULT '',
+      actor_role TEXT NOT NULL DEFAULT 'user',
+      action TEXT NOT NULL,
+      resource_type TEXT NOT NULL,
+      resource_id TEXT,
+      ip_address TEXT,
+      status TEXT NOT NULL DEFAULT 'success' CHECK (status IN ('success', 'denied', 'failed')),
+      details_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS integration_delivery_logs (
+      id TEXT PRIMARY KEY,
+      hook_key TEXT,
+      webhook_id TEXT REFERENCES webhook_endpoints(id) ON DELETE SET NULL,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      direction TEXT NOT NULL DEFAULT 'outbound' CHECK (direction IN ('outbound', 'inbound')),
+      status_code INTEGER,
+      success INTEGER NOT NULL DEFAULT 0,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS whatsapp_users (
+      wa_id TEXT PRIMARY KEY,
+      phone_number_display TEXT NOT NULL DEFAULT '',
+      profile_name TEXT NOT NULL DEFAULT '',
+      shadow_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      linked_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      active_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+      voice_replies_enabled INTEGER NOT NULL DEFAULT 0,
+      preferred_language TEXT NOT NULL DEFAULT 'en',
+      is_blocked INTEGER NOT NULL DEFAULT 0,
+      last_inbound_at TEXT,
+      last_outbound_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS whatsapp_link_codes (
+      id TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      wa_id TEXT,
+      expires_at TEXT NOT NULL,
+      consumed_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS whatsapp_messages (
+      id TEXT PRIMARY KEY,
+      wa_message_id TEXT UNIQUE,
+      wa_id TEXT NOT NULL,
+      direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
+      message_type TEXT NOT NULL,
+      conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+      media_id TEXT,
+      transcript TEXT,
+      body_preview TEXT NOT NULL DEFAULT '',
+      delivery_status TEXT NOT NULL DEFAULT 'received',
+      error_code TEXT,
+      error_message TEXT,
+      provider_used TEXT,
+      model_used TEXT,
+      voice_used INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_definitions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      slug TEXT NOT NULL,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      system_instructions TEXT NOT NULL DEFAULT '',
+      preferred_provider_id TEXT,
+      preferred_model_id TEXT,
+      fallback_provider_id TEXT,
+      fallback_model_id TEXT,
+      capabilities_json TEXT NOT NULL DEFAULT '[]',
+      tool_permissions_json TEXT NOT NULL DEFAULT '[]',
+      allowed_tool_ids_json TEXT NOT NULL DEFAULT '[]',
+      expected_output_format TEXT NOT NULL DEFAULT 'structured_markdown',
+      max_tokens INTEGER NOT NULL DEFAULT 1800,
+      timeout_ms INTEGER NOT NULL DEFAULT 30000,
+      max_retries INTEGER NOT NULL DEFAULT 1,
+      evaluation_criteria_json TEXT NOT NULL DEFAULT '[]',
+      is_system INTEGER NOT NULL DEFAULT 1,
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_workspaces (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      slug TEXT NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'general',
+      active_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+      default_mode TEXT NOT NULL DEFAULT 'auto' CHECK (default_mode IN ('auto', 'single', 'parallel', 'sequential', 'consensus')),
+      review_mode TEXT NOT NULL DEFAULT 'single' CHECK (review_mode IN ('none', 'single', 'multiple', 'peer', 'hybrid')),
+      preferred_provider_id TEXT,
+      preferred_models_json TEXT NOT NULL DEFAULT '{}',
+      tool_permissions_json TEXT NOT NULL DEFAULT '[]',
+      limits_json TEXT NOT NULL DEFAULT '{}',
+      custom_instructions TEXT NOT NULL DEFAULT '',
+      is_system INTEGER NOT NULL DEFAULT 1,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS orchestration_runs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+      message_id TEXT,
+      workspace_id TEXT NOT NULL,
+      requested_mode TEXT NOT NULL DEFAULT 'auto',
+      effective_mode TEXT NOT NULL DEFAULT 'single',
+      review_mode TEXT NOT NULL DEFAULT 'none',
+      status TEXT NOT NULL DEFAULT 'queued',
+      plan_json TEXT,
+      steps_json TEXT,
+      review_reports_json TEXT,
+      usage_summary_json TEXT,
+      error_message TEXT,
+      started_at TEXT NOT NULL,
+      completed_at TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_executions (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      subtask_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      agent_name TEXT NOT NULL,
+      agent_role TEXT NOT NULL,
+      task_title TEXT NOT NULL,
+      depends_on_json TEXT NOT NULL DEFAULT '[]',
+      provider_id TEXT,
+      model_id TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0,
+      reported_cost_usd REAL,
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      summary TEXT NOT NULL DEFAULT '',
+      output_text TEXT NOT NULL DEFAULT '',
+      error_message TEXT,
+      started_at TEXT,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS shared_context_entries (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+      author_agent_id TEXT NOT NULL,
+      entry_type TEXT NOT NULL DEFAULT 'finding',
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      metadata_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_policies (
+      tool_id TEXT PRIMARY KEY,
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      requires_approval INTEGER NOT NULL DEFAULT 0,
+      allowed_roles_json TEXT NOT NULL DEFAULT '["admin","user"]',
+      rate_limit_per_min INTEGER NOT NULL DEFAULT 30,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_approvals (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT,
+      run_id TEXT,
+      agent_id TEXT,
+      tool_id TEXT NOT NULL,
+      args_json TEXT NOT NULL DEFAULT '{}',
+      risk_level TEXT NOT NULL DEFAULT 'external_comms',
+      reason TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
+      decision_note TEXT,
+      decided_by TEXT,
+      result_json TEXT,
+      created_at TEXT NOT NULL,
+      decided_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_execution_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT,
+      run_id TEXT,
+      agent_id TEXT,
+      tool_id TEXT NOT NULL,
+      risk_level TEXT NOT NULL DEFAULT 'read_only',
+      status TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS integration_connections (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider_id TEXT NOT NULL,
+      auth_type TEXT NOT NULL DEFAULT 'api_key' CHECK (auth_type IN ('oauth2', 'api_key', 'webhook', 'workspace_oauth')),
+      status TEXT NOT NULL DEFAULT 'connected' CHECK (status IN ('connected', 'expired', 'revoked', 'error')),
+      account_label TEXT NOT NULL DEFAULT '',
+      external_account_id TEXT,
+      granted_scopes_json TEXT NOT NULL DEFAULT '[]',
+      encrypted_credentials TEXT NOT NULL DEFAULT '',
+      encrypted_refresh_token TEXT,
+      expires_at TEXT,
+      last_tested_at TEXT,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_id, provider_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS mcp_servers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL DEFAULT '',
+      endpoint_url TEXT NOT NULL,
+      transport TEXT NOT NULL DEFAULT 'http_jsonrpc' CHECK (transport IN ('http_jsonrpc', 'sse_http')),
+      auth_type TEXT NOT NULL DEFAULT 'none' CHECK (auth_type IN ('none', 'bearer', 'api_key', 'custom_header')),
+      encrypted_auth_secret TEXT,
+      auth_header_name TEXT NOT NULL DEFAULT 'Authorization',
+      approval_status TEXT NOT NULL DEFAULT 'pending' CHECK (approval_status IN ('pending', 'approved', 'rejected')),
+      is_enabled INTEGER NOT NULL DEFAULT 0,
+      allowed_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+      rate_limit_per_min INTEGER NOT NULL DEFAULT 15,
+      timeout_ms INTEGER NOT NULL DEFAULT 12000,
+      capabilities_json TEXT NOT NULL DEFAULT '{}',
+      last_discovered_at TEXT,
+      last_error TEXT,
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS mcp_server_tools (
+      id TEXT PRIMARY KEY,
+      server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+      tool_name TEXT NOT NULL,
+      registered_tool_id TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL DEFAULT '',
+      input_schema_json TEXT NOT NULL DEFAULT '{}',
+      risk_level TEXT NOT NULL DEFAULT 'external_comms',
+      is_approved INTEGER NOT NULL DEFAULT 0,
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      allowed_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS automation_workflows (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      trigger_type TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_type IN ('manual', 'webhook', 'schedule')),
+      trigger_config_json TEXT NOT NULL DEFAULT '{}',
+      steps_json TEXT NOT NULL DEFAULT '[]',
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      last_run_at TEXT,
+      last_status TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS automation_workflow_runs (
+      id TEXT PRIMARY KEY,
+      workflow_id TEXT NOT NULL REFERENCES automation_workflows(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'pending_approval', 'failed')),
+      trigger_payload_json TEXT NOT NULL DEFAULT '{}',
+      step_results_json TEXT NOT NULL DEFAULT '[]',
+      error_message TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS browser_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      current_url TEXT NOT NULL DEFAULT '',
+      page_title TEXT NOT NULL DEFAULT '',
+      allowed_domains_json TEXT NOT NULL DEFAULT '[]',
+      blocked_domains_json TEXT NOT NULL DEFAULT '[]',
+      history_json TEXT NOT NULL DEFAULT '[]',
+      last_text_excerpt TEXT NOT NULL DEFAULT '',
+      last_forms_json TEXT NOT NULL DEFAULT '[]',
+      last_links_json TEXT NOT NULL DEFAULT '[]',
+      step_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id, created_at DESC);
@@ -403,7 +817,95 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_payment_transactions_user ON payment_transactions(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_subscription_history_user ON subscription_history(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_credit_reservations_status ON credit_reservations(status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_project_tasks_user_proj ON project_tasks(user_id, project_id, sort_order ASC);
+    CREATE INDEX IF NOT EXISTS idx_project_tasks_user_conv ON project_tasks(user_id, conversation_id, sort_order ASC);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON admin_audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON admin_audit_logs(actor_user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_integration_deliveries_created ON integration_delivery_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_whatsapp_users_linked ON whatsapp_users(linked_user_id);
+    CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_wa ON whatsapp_messages(wa_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_whatsapp_link_codes_user ON whatsapp_link_codes(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_definitions_user ON agent_definitions(user_id, is_enabled);
+    CREATE INDEX IF NOT EXISTS idx_agent_workspaces_user ON agent_workspaces(user_id, is_system);
+    CREATE INDEX IF NOT EXISTS idx_orchestration_runs_conv ON orchestration_runs(user_id, conversation_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_executions_run ON agent_executions(run_id, user_id);
+    CREATE INDEX IF NOT EXISTS idx_shared_context_run ON shared_context_entries(run_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_tool_approvals_user ON tool_approvals(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tool_logs_user_tool ON tool_execution_logs(user_id, tool_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_integration_connections_user ON integration_connections(user_id, provider_id);
+    CREATE INDEX IF NOT EXISTS idx_mcp_servers_status ON mcp_servers(approval_status, is_enabled);
+    CREATE INDEX IF NOT EXISTS idx_mcp_server_tools_server ON mcp_server_tools(server_id, is_approved, is_enabled);
+    CREATE INDEX IF NOT EXISTS idx_automation_workflows_user ON automation_workflows(user_id, is_enabled);
+    CREATE INDEX IF NOT EXISTS idx_automation_runs_workflow ON automation_workflow_runs(workflow_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_browser_sessions_user ON browser_sessions(user_id, updated_at DESC);
   `);
+
+  const toolPolicyCols = db
+    .prepare(`PRAGMA table_info(tool_policies)`)
+    .all() as Array<{ name: string }>;
+  const toolPolicyColSet = new Set(toolPolicyCols.map((c) => c.name));
+  if (!toolPolicyColSet.has('version')) {
+    db.exec(`ALTER TABLE tool_policies ADD COLUMN version TEXT NOT NULL DEFAULT '1.0.0';`);
+  }
+  if (!toolPolicyColSet.has('timeout_ms')) {
+    db.exec(`ALTER TABLE tool_policies ADD COLUMN timeout_ms INTEGER NOT NULL DEFAULT 15000;`);
+  }
+  if (!toolPolicyColSet.has('updated_by')) {
+    db.exec(`ALTER TABLE tool_policies ADD COLUMN updated_by TEXT;`);
+  }
+
+  const existingWorkspacesTable = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_workspaces'`)
+    .get() as { sql?: string } | undefined;
+
+  if (existingWorkspacesTable?.sql && !existingWorkspacesTable.sql.includes("'consensus'")) {
+    db.pragma('foreign_keys = OFF');
+    const migrateWorkspaces = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE agent_workspaces_migrated (
+          id TEXT PRIMARY KEY,
+          user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          slug TEXT NOT NULL,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL DEFAULT 'general',
+          active_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+          default_mode TEXT NOT NULL DEFAULT 'auto' CHECK (default_mode IN ('auto', 'single', 'parallel', 'sequential', 'consensus')),
+          review_mode TEXT NOT NULL DEFAULT 'single' CHECK (review_mode IN ('none', 'single', 'multiple', 'peer', 'hybrid')),
+          preferred_provider_id TEXT,
+          preferred_models_json TEXT NOT NULL DEFAULT '{}',
+          tool_permissions_json TEXT NOT NULL DEFAULT '[]',
+          limits_json TEXT NOT NULL DEFAULT '{}',
+          custom_instructions TEXT NOT NULL DEFAULT '',
+          is_system INTEGER NOT NULL DEFAULT 1,
+          is_default INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        INSERT INTO agent_workspaces_migrated (
+          id, user_id, slug, name, description, category, active_agent_ids_json,
+          default_mode, review_mode, preferred_provider_id, preferred_models_json,
+          tool_permissions_json, limits_json, custom_instructions, is_system, is_default, created_at, updated_at
+        )
+        SELECT
+          id, user_id, slug, name, description, category, active_agent_ids_json,
+          CASE
+            WHEN default_mode IN ('auto', 'single', 'parallel', 'sequential', 'consensus') THEN default_mode
+            ELSE 'auto'
+          END,
+          review_mode, preferred_provider_id, preferred_models_json,
+          tool_permissions_json, limits_json, custom_instructions, is_system, is_default, created_at, updated_at
+        FROM agent_workspaces;
+
+        DROP TABLE agent_workspaces;
+        ALTER TABLE agent_workspaces_migrated RENAME TO agent_workspaces;
+        CREATE INDEX IF NOT EXISTS idx_agent_workspaces_user ON agent_workspaces(user_id, is_system);
+      `);
+    });
+    migrateWorkspaces();
+    db.pragma('foreign_keys = ON');
+  }
 
   // Safe idempotent column additions on user_memories for cross-conversation reinforcement
   const memoryCols = db
@@ -423,6 +925,349 @@ export function initDatabase(): void {
     db.exec(`ALTER TABLE user_memories ADD COLUMN updated_at TEXT;`);
   }
 
+  // Safe idempotent column additions on conversations & messages for Phase 1 Research + Compliance
+  const convCols = db
+    .prepare(`PRAGMA table_info(conversations)`)
+    .all() as Array<{ name: string }>;
+  const convColSet = new Set(convCols.map((c) => c.name));
+  if (!convColSet.has('research_enabled')) {
+    db.exec(`ALTER TABLE conversations ADD COLUMN research_enabled INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!convColSet.has('workspace_id')) {
+    db.exec(`ALTER TABLE conversations ADD COLUMN workspace_id TEXT DEFAULT 'ws-general-intelligence';`);
+  }
+  if (!convColSet.has('orchestration_mode')) {
+    db.exec(`ALTER TABLE conversations ADD COLUMN orchestration_mode TEXT DEFAULT 'auto';`);
+  }
+
+  const msgCols = db
+    .prepare(`PRAGMA table_info(messages)`)
+    .all() as Array<{ name: string }>;
+  const msgColSet = new Set(msgCols.map((c) => c.name));
+  if (!msgColSet.has('knowledge_mode')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN knowledge_mode TEXT NOT NULL DEFAULT 'baseline_knowledge';`);
+  }
+  if (!msgColSet.has('compliance_triggers_json')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN compliance_triggers_json TEXT;`);
+  }
+  if (!msgColSet.has('orchestration_run_id')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN orchestration_run_id TEXT;`);
+  }
+
+  const agentCols = db
+    .prepare(`PRAGMA table_info(agent_definitions)`)
+    .all() as Array<{ name: string }>;
+  const agentColSet = new Set(agentCols.map((c) => c.name));
+  if (!agentColSet.has('allowed_tool_ids_json')) {
+    db.exec(`ALTER TABLE agent_definitions ADD COLUMN allowed_tool_ids_json TEXT NOT NULL DEFAULT '[]';`);
+  }
+
+  // Safe idempotent structured_profile_json column for user_persona_profiles
+  const personaCols = db
+    .prepare(`PRAGMA table_info(user_persona_profiles)`)
+    .all() as Array<{ name: string }>;
+  const personaColSet = new Set(personaCols.map((c) => c.name));
+  if (!personaColSet.has('structured_profile_json')) {
+    db.exec(`ALTER TABLE user_persona_profiles ADD COLUMN structured_profile_json TEXT;`);
+  }
+
+  // Safe idempotent columns on tool_approvals for atomic single-use + workspace/task/args binding
+  const approvalCols = db
+    .prepare(`PRAGMA table_info(tool_approvals)`)
+    .all() as Array<{ name: string }>;
+  const approvalColSet = new Set(approvalCols.map((c) => c.name));
+  if (!approvalColSet.has('consumed_at')) {
+    db.exec(`ALTER TABLE tool_approvals ADD COLUMN consumed_at TEXT;`);
+  }
+  if (!approvalColSet.has('workspace_id')) {
+    db.exec(`ALTER TABLE tool_approvals ADD COLUMN workspace_id TEXT;`);
+  }
+  if (!approvalColSet.has('workspace_task_id')) {
+    db.exec(`ALTER TABLE tool_approvals ADD COLUMN workspace_task_id TEXT;`);
+  }
+  if (!approvalColSet.has('action_hash')) {
+    db.exec(`ALTER TABLE tool_approvals ADD COLUMN action_hash TEXT;`);
+  }
+
+  if (!convColSet.has('master_workspace_id')) {
+    db.exec(`ALTER TABLE conversations ADD COLUMN master_workspace_id TEXT;`);
+  }
+  const docCols = db
+    .prepare(`PRAGMA table_info(documents)`)
+    .all() as Array<{ name: string }>;
+  const docColSet = new Set(docCols.map((c) => c.name));
+  if (!docColSet.has('master_workspace_id')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN master_workspace_id TEXT;`);
+  }
+
+  // Persist consumed OAuth CSRF nonces across process restarts / instances
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS oauth_consumed_nonces (
+      nonce TEXT PRIMARY KEY,
+      expires_at TEXT NOT NULL,
+      consumed_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS beta_invites (
+      id TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL UNIQUE,
+      code_prefix TEXT NOT NULL DEFAULT '',
+      email TEXT,
+      max_uses INTEGER NOT NULL DEFAULT 1,
+      uses_count INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT,
+      revoked_at TEXT,
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS security_events (
+      id TEXT PRIMARY KEY,
+      severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'high', 'critical')),
+      event_type TEXT NOT NULL,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      ip_address TEXT,
+      resource_type TEXT,
+      resource_id TEXT,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      alert_dispatched INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS daily_usage_quotas (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      day_utc TEXT NOT NULL,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      tool_count INTEGER NOT NULL DEFAULT 0,
+      sandbox_count INTEGER NOT NULL DEFAULT 0,
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, day_utc)
+    );
+
+    CREATE TABLE IF NOT EXISTS backup_records (
+      id TEXT PRIMARY KEY,
+      file_path TEXT NOT NULL,
+      manifest_path TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      row_counts_json TEXT NOT NULL DEFAULT '{}',
+      verified_at TEXT,
+      verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending', 'verified', 'failed')),
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_security_events_severity ON security_events(severity, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_beta_invites_email ON beta_invites(email);
+    CREATE INDEX IF NOT EXISTS idx_daily_quotas_user_day ON daily_usage_quotas(user_id, day_utc);
+
+    -- ==================== ZAPP AI MASTER WORKSPACES ====================
+
+    CREATE TABLE IF NOT EXISTS master_workspaces (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      objective TEXT NOT NULL DEFAULT '',
+      workspace_type TEXT NOT NULL DEFAULT 'business' CHECK (workspace_type IN (
+        'business', 'software_development', 'research', 'education',
+        'content_creation', 'personal_productivity', 'finance_planning', 'custom'
+      )),
+      working_style TEXT NOT NULL DEFAULT 'balanced',
+      custom_instructions TEXT NOT NULL DEFAULT '',
+      budget_limit_usd REAL NOT NULL DEFAULT 2.0,
+      spent_usd REAL NOT NULL DEFAULT 0,
+      daily_limit_usd REAL NOT NULL DEFAULT 0.75,
+      max_autonomous_steps INTEGER NOT NULL DEFAULT 5,
+      retention_days INTEGER NOT NULL DEFAULT 90,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'suspended')),
+      suspended_reason TEXT,
+      agent_preset_id TEXT NOT NULL DEFAULT 'ws-general-intelligence',
+      allowed_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+      allowed_tool_ids_json TEXT NOT NULL DEFAULT '[]',
+      preferred_models_json TEXT NOT NULL DEFAULT '{}',
+      approval_policy_json TEXT NOT NULL DEFAULT '{}',
+      last_resumed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_knowledge (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'note' CHECK (kind IN (
+        'instruction', 'note', 'decision', 'summary', 'task_result', 'document_ref'
+      )),
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      source_type TEXT NOT NULL DEFAULT 'user_confirmed' CHECK (source_type IN (
+        'user_confirmed', 'ai_suggested', 'task_output'
+      )),
+      is_confirmed INTEGER NOT NULL DEFAULT 1,
+      source_task_id TEXT,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_tasks (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      parent_task_id TEXT REFERENCES workspace_tasks(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      objective TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN (
+        'draft', 'queued', 'planning', 'running', 'awaiting_approval', 'completed', 'failed', 'cancelled'
+      )),
+      priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
+      due_date TEXT,
+      assigned_agent_id TEXT,
+      assigned_agent_name TEXT,
+      selected_tool_ids_json TEXT NOT NULL DEFAULT '[]',
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      max_retries INTEGER NOT NULL DEFAULT 1,
+      timeout_ms INTEGER NOT NULL DEFAULT 60000,
+      checkpoint_json TEXT NOT NULL DEFAULT '{}',
+      idempotency_key TEXT,
+      budget_cap_usd REAL NOT NULL DEFAULT 0.35,
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
+      actual_cost_usd REAL NOT NULL DEFAULT 0,
+      prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0,
+      output_summary TEXT NOT NULL DEFAULT '',
+      error_message TEXT,
+      cancel_requested INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT,
+      completed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_task_dependencies (
+      task_id TEXT NOT NULL REFERENCES workspace_tasks(id) ON DELETE CASCADE,
+      depends_on_task_id TEXT NOT NULL REFERENCES workspace_tasks(id) ON DELETE CASCADE,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      PRIMARY KEY (task_id, depends_on_task_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_task_executions (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES workspace_tasks(id) ON DELETE CASCADE,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      attempt_number INTEGER NOT NULL DEFAULT 1,
+      run_id TEXT,
+      agent_id TEXT,
+      provider_id TEXT,
+      model_id TEXT,
+      status TEXT NOT NULL DEFAULT 'running',
+      step_summary TEXT NOT NULL DEFAULT '',
+      checkpoint_stage TEXT NOT NULL DEFAULT 'queued',
+      usage_json TEXT NOT NULL DEFAULT '{}',
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
+      actual_cost_usd REAL NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT,
+      started_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_team_configs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      agent_ids_json TEXT NOT NULL DEFAULT '[]',
+      agent_responsibilities_json TEXT NOT NULL DEFAULT '{}',
+      preferred_models_json TEXT NOT NULL DEFAULT '{}',
+      allowed_tool_ids_json TEXT NOT NULL DEFAULT '[]',
+      is_reusable_template INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_files (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+      filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      version_number INTEGER NOT NULL DEFAULT 1,
+      parent_file_id TEXT,
+      category TEXT NOT NULL DEFAULT 'reference',
+      summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_artifacts (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      source_task_id TEXT REFERENCES workspace_tasks(id) ON DELETE SET NULL,
+      name TEXT NOT NULL,
+      artifact_type TEXT NOT NULL DEFAULT 'report',
+      mime_type TEXT NOT NULL DEFAULT 'text/markdown',
+      file_ext TEXT NOT NULL DEFAULT '.md',
+      storage_rel_path TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      version_number INTEGER NOT NULL DEFAULT 1,
+      summary TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_activity (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      actor_type TEXT NOT NULL DEFAULT 'user' CHECK (actor_type IN ('user', 'agent', 'system', 'admin')),
+      actor_id TEXT,
+      event_type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_usage_ledger (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES master_workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      task_id TEXT REFERENCES workspace_tasks(id) ON DELETE SET NULL,
+      agent_id TEXT,
+      provider_id TEXT,
+      model_id TEXT,
+      tool_id TEXT,
+      prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0,
+      is_estimated INTEGER NOT NULL DEFAULT 1,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_master_ws_user_status ON master_workspaces(user_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ws_knowledge_ws_user ON workspace_knowledge(workspace_id, user_id, kind, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ws_tasks_ws_user_status ON workspace_tasks(workspace_id, user_id, status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ws_tasks_idempotency ON workspace_tasks(workspace_id, user_id, idempotency_key);
+    CREATE INDEX IF NOT EXISTS idx_ws_task_execs_task ON workspace_task_executions(task_id, user_id, attempt_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_ws_files_ws_user ON workspace_files(workspace_id, user_id, filename, version_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_ws_artifacts_ws_user ON workspace_artifacts(workspace_id, user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ws_activity_ws_user ON workspace_activity(workspace_id, user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ws_usage_ws_user ON workspace_usage_ledger(workspace_id, user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tool_approvals_ws_task ON tool_approvals(user_id, workspace_id, workspace_task_id, created_at DESC);
+  `);
+
+  enforceStrictDataPermissions();
+
   const now = new Date().toISOString();
 
   const seedProvider = db.prepare(`
@@ -431,14 +1276,19 @@ export function initDatabase(): void {
   `);
 
   const providers: Array<[string, string, string, string, number, number, string[]]> = [
-    ['gemini', 'Google Gemini', 'GEMINI_API_KEY', 'https://generativelanguage.googleapis.com', 1, 1, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']],
-    ['deepseek', 'DeepSeek', 'DEEPSEEK_API_KEY', 'https://api.deepseek.com/v1', 1, 2, ['deepseek-chat', 'deepseek-reasoner']],
-    ['openrouter', 'OpenRouter', 'OPENROUTER_API_KEY', 'https://openrouter.ai/api/v1', 1, 3, ['openrouter/free', 'meta-llama/llama-3.3-70b-instruct:free', 'openai/gpt-4o-mini']],
-    ['openai', 'OpenAI', 'OPENAI_API_KEY', 'https://api.openai.com/v1', 1, 4, ['gpt-4o-mini', 'gpt-4o', 'o3-mini']],
-    ['anthropic', 'Anthropic Claude', 'ANTHROPIC_API_KEY', 'https://api.anthropic.com/v1', 1, 5, ['claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest']],
-    ['foundry', 'Microsoft Foundry', 'AZURE_FOUNDRY_API_KEY', '', 0, 6, ['gpt-4o-mini', 'gpt-4o']],
-    ['qwen', 'Alibaba Qwen', 'QWEN_API_KEY', 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', 1, 7, ['qwen-plus', 'qwen-max', 'qwen-turbo']],
-    ['llama', 'Meta Llama (Compatible)', 'LLAMA_API_KEY', 'https://api.groq.com/openai/v1', 1, 8, ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant']],
+    ['gemini', 'Google Gemini', 'GEMINI_API_KEY', 'https://generativelanguage.googleapis.com', 1, 1, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']],
+    ['openrouter', 'OpenRouter (Fallback & Free)', 'OPENROUTER_API_KEY', 'https://openrouter.ai/api/v1', 1, 2, ['openrouter/free', 'meta-llama/llama-3.3-70b-instruct:free', 'openai/gpt-4o-mini']],
+    ['groq', 'Groq (Free Fast Tier)', 'GROQ_API_KEY', 'https://api.groq.com/openai/v1', 1, 3, ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant']],
+    ['deepseek', 'DeepSeek', 'DEEPSEEK_API_KEY', 'https://api.deepseek.com/v1', 1, 4, ['deepseek-chat', 'deepseek-reasoner']],
+    ['grok', 'xAI Grok', 'GROK_API_KEY', 'https://api.x.ai/v1', 1, 5, ['grok-3-mini-fast', 'grok-3-fast', 'grok-3']],
+    ['openai', 'OpenAI', 'OPENAI_API_KEY', 'https://api.openai.com/v1', 1, 6, ['gpt-4o-mini', 'gpt-4o', 'o3-mini']],
+    ['anthropic', 'Anthropic Claude', 'ANTHROPIC_API_KEY', 'https://api.anthropic.com/v1', 1, 7, ['claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest']],
+    ['foundry', 'Microsoft Foundry', 'AZURE_FOUNDRY_API_KEY', '', 0, 8, ['gpt-4o-mini', 'gpt-4o']],
+    ['qwen', 'Alibaba Qwen', 'QWEN_API_KEY', 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', 1, 9, ['qwen-plus', 'qwen-max', 'qwen-turbo']],
+    ['llama', 'Meta Llama (Compatible)', 'LLAMA_API_KEY', 'https://api.groq.com/openai/v1', 1, 10, ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant']],
+    ['cloudflare', 'Cloudflare Workers AI', 'CLOUDFLARE_API_TOKEN', 'https://api.cloudflare.com/client/v4', 1, 11, ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/qwen/qwen2.5-coder-32b-instruct']],
+    ['cohere', 'Cohere Command', 'COHERE_API_KEY', 'https://api.cohere.com/v2', 1, 12, ['command-a-03-2025', 'command-r-plus-08-2024']],
+    ['mistral', 'Mistral AI', 'MISTRAL_API_KEY', 'https://api.mistral.ai/v1', 1, 13, ['mistral-large-latest', 'mistral-small-latest', 'codestral-latest']],
   ];
 
   for (const [id, displayName, envVar, baseUrl, isEnabled, priority, models] of providers) {
@@ -460,6 +1310,11 @@ export function initDatabase(): void {
     number, number, 'fast' | 'balanced' | 'deliberate', 'economy' | 'standard' | 'premium',
     number, number, number
   ]> = [
+    [
+      'gemini:gemini-3.5-flash-lite', 'gemini', 'gemini-3.5-flash-lite', 'Gemini 3.5 Flash Lite',
+      ['chat', 'fast', 'vision', 'documents', 'search_grounding', 'coding', 'reasoning'],
+      1000000, 1, 1, 1, 1, 83, 83, 'fast', 'economy', 0.075, 0.30, 1,
+    ],
     [
       'gemini:gemini-3.1-flash-lite', 'gemini', 'gemini-3.1-flash-lite', 'Gemini Flash Lite',
       ['chat', 'fast', 'vision', 'documents', 'search_grounding', 'coding'],
@@ -483,12 +1338,27 @@ export function initDatabase(): void {
     [
       'openrouter:openrouter/free', 'openrouter', 'openrouter/free', 'OpenRouter Free Auto',
       ['chat', 'fast', 'coding', 'documents'],
-      128000, 0, 1, 1, 0, 80, 79, 'fast', 'economy', 0.0, 0.0, 1,
+      128000, 0, 1, 1, 0, 81, 80, 'fast', 'economy', 0.0, 0.0, 1,
+    ],
+    [
+      'openrouter:meta-llama/llama-3.3-70b-instruct:free', 'openrouter', 'meta-llama/llama-3.3-70b-instruct:free', 'OpenRouter Llama 3.3 70B Free',
+      ['chat', 'fast', 'coding', 'reasoning', 'documents'],
+      128000, 0, 1, 1, 0, 84, 83, 'fast', 'economy', 0.0, 0.0, 1,
     ],
     [
       'openrouter:openai/gpt-4o-mini', 'openrouter', 'openai/gpt-4o-mini', 'OpenRouter GPT-4o Mini (Fallback)',
       ['chat', 'fast', 'coding', 'vision', 'documents'],
       128000, 1, 1, 1, 0, 84, 82, 'fast', 'economy', 0.15, 0.60, 1,
+    ],
+    [
+      'groq:llama-3.3-70b-versatile', 'groq', 'llama-3.3-70b-versatile', 'Groq Llama 3.3 70B (Free Fast)',
+      ['chat', 'fast', 'coding', 'reasoning', 'documents'],
+      128000, 0, 1, 1, 0, 85, 84, 'fast', 'economy', 0.0, 0.0, 1,
+    ],
+    [
+      'groq:llama-3.1-8b-instant', 'groq', 'llama-3.1-8b-instant', 'Groq Llama 3.1 8B Instant (Free)',
+      ['chat', 'fast', 'documents'],
+      128000, 0, 1, 1, 0, 74, 72, 'fast', 'economy', 0.0, 0.0, 1,
     ],
     [
       'openai:gpt-4o-mini', 'openai', 'gpt-4o-mini', 'OpenAI GPT-4o Mini',
@@ -524,6 +1394,51 @@ export function initDatabase(): void {
       'llama:llama-3.3-70b-versatile', 'llama', 'llama-3.3-70b-versatile', 'Llama 3.3 70B',
       ['chat', 'fast', 'coding', 'documents'],
       128000, 0, 1, 1, 0, 82, 80, 'fast', 'economy', 0.59, 0.79, 1,
+    ],
+    [
+      'grok:grok-3-mini-fast', 'grok', 'grok-3-mini-fast', 'Grok 3 Mini Fast',
+      ['chat', 'fast', 'coding', 'reasoning'],
+      131072, 0, 1, 1, 0, 84, 83, 'fast', 'economy', 0.30, 0.50, 1,
+    ],
+    [
+      'grok:grok-3-fast', 'grok', 'grok-3-fast', 'Grok 3 Fast',
+      ['chat', 'fast', 'coding', 'reasoning', 'documents'],
+      131072, 0, 1, 1, 0, 88, 87, 'fast', 'standard', 0.60, 2.00, 1,
+    ],
+    [
+      'cloudflare:@cf/meta/llama-3.3-70b-instruct-fp8-fast', 'cloudflare', '@cf/meta/llama-3.3-70b-instruct-fp8-fast', 'Cloudflare Llama 3.3 70B FP8 Fast',
+      ['chat', 'fast', 'coding', 'reasoning', 'documents'],
+      24000, 0, 1, 1, 0, 84, 83, 'fast', 'economy', 0.29, 2.25, 1,
+    ],
+    [
+      'cloudflare:@cf/qwen/qwen2.5-coder-32b-instruct', 'cloudflare', '@cf/qwen/qwen2.5-coder-32b-instruct', 'Cloudflare Qwen 2.5 Coder 32B',
+      ['coding', 'fast', 'documents'],
+      32768, 0, 1, 1, 0, 89, 82, 'fast', 'economy', 0.66, 1.00, 1,
+    ],
+    [
+      'cohere:command-a-03-2025', 'cohere', 'command-a-03-2025', 'Cohere Command A',
+      ['chat', 'reasoning', 'coding', 'documents'],
+      256000, 0, 1, 1, 0, 88, 89, 'balanced', 'standard', 2.50, 10.00, 1,
+    ],
+    [
+      'cohere:command-r-plus-08-2024', 'cohere', 'command-r-plus-08-2024', 'Cohere Command R+',
+      ['chat', 'reasoning', 'documents'],
+      128000, 0, 1, 1, 0, 82, 85, 'balanced', 'standard', 2.50, 10.00, 1,
+    ],
+    [
+      'mistral:mistral-large-latest', 'mistral', 'mistral-large-latest', 'Mistral Large',
+      ['chat', 'coding', 'reasoning', 'documents'],
+      128000, 0, 1, 1, 0, 91, 90, 'balanced', 'standard', 2.00, 6.00, 1,
+    ],
+    [
+      'mistral:mistral-small-latest', 'mistral', 'mistral-small-latest', 'Mistral Small',
+      ['chat', 'fast', 'coding', 'documents'],
+      32000, 0, 1, 1, 0, 81, 80, 'fast', 'economy', 0.10, 0.30, 1,
+    ],
+    [
+      'mistral:codestral-latest', 'mistral', 'codestral-latest', 'Mistral Codestral',
+      ['coding', 'fast', 'documents'],
+      256000, 0, 1, 1, 0, 93, 84, 'fast', 'economy', 0.30, 0.90, 1,
     ],
   ];
 
@@ -713,6 +1628,9 @@ export function initDatabase(): void {
     ['grace_period_days', '5'],
     ['topup_expiry_days', '90'],
     ['active_payment_gateway', 'paystack'],
+    ['whatsapp_enabled', 'true'],
+    ['whatsapp_voice_replies_enabled', 'false'],
+    ['whatsapp_max_daily_voice_replies', '5'],
   ];
 
   for (const [k, v] of defaultSettings) {
@@ -724,6 +1642,410 @@ export function initDatabase(): void {
     db.prepare(`UPDATE system_settings SET value = 'paystack' WHERE key = 'active_payment_gateway' AND value = 'payfast'`).run();
     db.prepare(`UPDATE system_settings SET value = '2.9' WHERE key = 'payment_fee_percent' AND value = '3.2'`).run();
     db.prepare(`UPDATE system_settings SET value = '1.00' WHERE key = 'payment_fee_fixed_zar' AND value = '2.00'`).run();
+  }
+
+  // Seed default Phase 3 MCY integration hooks (disabled until admin configures HTTPS endpoint + env credentials)
+  const seedHook = db.prepare(`
+    INSERT OR IGNORE INTO integration_hooks (
+      id, hook_key, name, description, target_url, auth_header_name, env_secret_name, signing_secret_env,
+      allowed_roles_json, requires_consent, is_enabled, timeout_ms, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  seedHook.run(
+    'hook-cipc-status',
+    'cipc_status_lookup',
+    'CIPC Enterprise Status Lookup',
+    'Queries MCY internal CIPC verification bridge by registration number with POPIA consent & data minimisation.',
+    '',
+    'Authorization',
+    'MCY_CIPC_HOOK_API_KEY',
+    'MCY_HOOK_SIGNING_SECRET',
+    JSON.stringify(['admin', 'user']),
+    1,
+    0,
+    8000,
+    now,
+    now
+  );
+  seedHook.run(
+    'hook-mcy-client',
+    'mcy_client_lookup',
+    'MCY Client Record Lookup',
+    'Fetches minimal non-sensitive client verification metadata from MCY internal CRM webhook.',
+    '',
+    'Authorization',
+    'MCY_CRM_HOOK_API_KEY',
+    'MCY_HOOK_SIGNING_SECRET',
+    JSON.stringify(['admin']),
+    1,
+    0,
+    8000,
+    now,
+    now
+  );
+  seedHook.run(
+    'hook-mcy-task-push',
+    'mcy_project_task_push',
+    'MCY Project Board Task Push',
+    'Synchronizes checklist action items from Zapp AI project trackers to an external MCY project board endpoint.',
+    '',
+    'Authorization',
+    'MCY_BOARD_HOOK_API_KEY',
+    'MCY_HOOK_SIGNING_SECRET',
+    JSON.stringify(['admin', 'user']),
+    1,
+    0,
+    8000,
+    now,
+    now
+  );
+
+  // Seed initial configurable specialist agents (non-destructive)
+  const seedAgent = db.prepare(`
+    INSERT OR IGNORE INTO agent_definitions (
+      id, user_id, slug, name, role, description, system_instructions,
+      preferred_provider_id, preferred_model_id, fallback_provider_id, fallback_model_id,
+      capabilities_json, tool_permissions_json, expected_output_format,
+      max_tokens, timeout_ms, max_retries, evaluation_criteria_json,
+      is_system, is_enabled, created_at, updated_at
+    ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+  `);
+
+  const seededAgents: Array<{
+    id: string;
+    slug: string;
+    name: string;
+    role: string;
+    description: string;
+    systemInstructions: string;
+    preferredProviderId: string | null;
+    preferredModelId: string | null;
+    fallbackProviderId: string | null;
+    fallbackModelId: string | null;
+    capabilities: string[];
+    toolPermissions: string[];
+    expectedOutputFormat: string;
+    maxTokens: number;
+    timeoutMs: number;
+    maxRetries: number;
+    evaluationCriteria: string[];
+  }> = [
+    {
+      id: 'agent-architect',
+      slug: 'architect',
+      name: 'Architect',
+      role: 'Planner & Coordinator',
+      description: 'Decomposes complex goals into specialist subtasks, decides execution dependencies, and coordinates delivery.',
+      systemInstructions: 'Focus on clear system decomposition, explicit task boundaries, dependency ordering, and practical risk identification.',
+      preferredProviderId: 'gemini',
+      preferredModelId: 'gemini-4-hydrogen',
+      fallbackProviderId: 'gemini',
+      fallbackModelId: 'gemini-3.5-flash-lite',
+      capabilities: ['architecture', 'planning'],
+      toolPermissions: ['project_documents', 'project_tracker', 'memory_read'],
+      expectedOutputFormat: 'structured_plan',
+      maxTokens: 1600,
+      timeoutMs: 25000,
+      maxRetries: 1,
+      evaluationCriteria: ['Goal coverage', 'Dependency correctness', 'Scope discipline'],
+    },
+    {
+      id: 'agent-researcher',
+      slug: 'research-agent',
+      name: 'Research Agent',
+      role: 'Evidence & Fact Verification',
+      description: 'Investigates facts, regulatory rules, citations, and current evidence without fabricating unverified sources.',
+      systemInstructions: 'Synthesize verifiable facts and clearly distinguish verified live evidence from baseline knowledge. Never invent URLs or deadlines.',
+      preferredProviderId: 'gemini',
+      preferredModelId: 'gemini-4-hydrogen',
+      fallbackProviderId: 'openrouter',
+      fallbackModelId: 'openrouter/free',
+      capabilities: ['research', 'education'],
+      toolPermissions: ['web_research', 'project_documents', 'sa_compliance'],
+      expectedOutputFormat: 'evidence_brief',
+      maxTokens: 1800,
+      timeoutMs: 30000,
+      maxRetries: 1,
+      evaluationCriteria: ['Source accuracy', 'No unsupported claims', 'Relevance'],
+    },
+    {
+      id: 'agent-coder',
+      slug: 'coding-agent',
+      name: 'Coding Agent',
+      role: 'Software Engineer & Debugger',
+      description: 'Designs production code, diagnoses bugs, writes SQL/APIs, and checks security and edge cases.',
+      systemInstructions: 'Deliver clean, modular, secure, production-ready code with clear edge-case handling. Never claim tests ran unless executed.',
+      preferredProviderId: 'deepseek',
+      preferredModelId: 'deepseek-reasoner',
+      fallbackProviderId: 'gemini',
+      fallbackModelId: 'gemini-4-hydrogen',
+      capabilities: ['coding', 'debugging', 'architecture'],
+      toolPermissions: ['project_documents', 'project_tracker'],
+      expectedOutputFormat: 'code_and_rationale',
+      maxTokens: 2400,
+      timeoutMs: 35000,
+      maxRetries: 1,
+      evaluationCriteria: ['Correctness', 'Security hygiene', 'Maintainability'],
+    },
+    {
+      id: 'agent-business',
+      slug: 'business-agent',
+      name: 'Business Agent',
+      role: 'Strategy, Finance & Compliance',
+      description: 'Analyzes unit economics, go-to-market plans, South African CIPC/SARS/PPPFA workflows, and operational execution.',
+      systemInstructions: 'Provide practical commercial strategy, transparent unit assumptions, ZAR budgeting when relevant, and accurate regulatory framing.',
+      preferredProviderId: 'gemini',
+      preferredModelId: 'gemini-4-hydrogen',
+      fallbackProviderId: 'grok',
+      fallbackModelId: 'grok-3-mini-fast',
+      capabilities: ['business', 'planning'],
+      toolPermissions: ['web_research', 'sa_compliance', 'project_tracker', 'visual_blocks'],
+      expectedOutputFormat: 'executive_brief',
+      maxTokens: 1800,
+      timeoutMs: 30000,
+      maxRetries: 1,
+      evaluationCriteria: ['Commercial realism', 'Compliance awareness', 'Actionability'],
+    },
+    {
+      id: 'agent-creative',
+      slug: 'creative-agent',
+      name: 'Creative Agent',
+      role: 'Communication & Learning Designer',
+      description: 'Crafts clear writing, study materials, narratives, and structured visual explanations tailored to audience level.',
+      systemInstructions: 'Communicate with clarity, warmth, and precision. Shape explanations, study decks, and narratives so readers immediately grasp key ideas.',
+      preferredProviderId: 'grok',
+      preferredModelId: 'grok-3-mini-fast',
+      fallbackProviderId: 'gemini',
+      fallbackModelId: 'gemini-3.5-flash-lite',
+      capabilities: ['creative', 'writing', 'education'],
+      toolPermissions: ['memory_read', 'visual_blocks'],
+      expectedOutputFormat: 'polished_narrative',
+      maxTokens: 1800,
+      timeoutMs: 28000,
+      maxRetries: 1,
+      evaluationCriteria: ['Clarity', 'Audience fit', 'Engagement'],
+    },
+    {
+      id: 'agent-analyst',
+      slug: 'data-analyst',
+      name: 'Data Analyst',
+      role: 'Quantitative & Systems Analyst',
+      description: 'Models numbers, financial calculations, comparisons, KPI breakdowns, and structured data interpretations.',
+      systemInstructions: 'Show explicit formulas and assumptions, verify arithmetic step by step, and structure key quantitative comparisons cleanly.',
+      preferredProviderId: 'deepseek',
+      preferredModelId: 'deepseek-chat',
+      fallbackProviderId: 'gemini',
+      fallbackModelId: 'gemini-4-hydrogen',
+      capabilities: ['data_analysis', 'math'],
+      toolPermissions: ['project_documents', 'visual_blocks'],
+      expectedOutputFormat: 'quantitative_analysis',
+      maxTokens: 1800,
+      timeoutMs: 30000,
+      maxRetries: 1,
+      evaluationCriteria: ['Arithmetic accuracy', 'Explicit assumptions', 'Data clarity'],
+    },
+    {
+      id: 'agent-auditor',
+      slug: 'auditor',
+      name: 'Auditor',
+      role: 'Independent Quality & Risk Judge',
+      description: 'Reviews outputs against user requirements for logic gaps, contradictions, security risks, and unsupported claims.',
+      systemInstructions: 'Critically inspect specialist findings and drafts against the original prompt. Flag contradictions, missing requirements, security flaws, or unverified claims.',
+      preferredProviderId: 'gemini',
+      preferredModelId: 'gemini-4-hydrogen',
+      fallbackProviderId: 'deepseek',
+      fallbackModelId: 'deepseek-reasoner',
+      capabilities: ['qa_audit', 'architecture'],
+      toolPermissions: ['sa_compliance'],
+      expectedOutputFormat: 'judge_scorecard_json',
+      maxTokens: 1200,
+      timeoutMs: 25000,
+      maxRetries: 1,
+      evaluationCriteria: ['Requirement adherence', 'Factual discipline', 'Consistency', 'Security & practicality'],
+    },
+  ];
+
+  for (const ag of seededAgents) {
+    seedAgent.run(
+      ag.id,
+      ag.slug,
+      ag.name,
+      ag.role,
+      ag.description,
+      ag.systemInstructions,
+      ag.preferredProviderId,
+      ag.preferredModelId,
+      ag.fallbackProviderId,
+      ag.fallbackModelId,
+      JSON.stringify(ag.capabilities),
+      JSON.stringify(ag.toolPermissions),
+      ag.expectedOutputFormat,
+      ag.maxTokens,
+      ag.timeoutMs,
+      ag.maxRetries,
+      JSON.stringify(ag.evaluationCriteria),
+      now,
+      now
+    );
+  }
+
+  // Seed preset Agent Workspaces (user-selectable & mid-conversation switchable)
+  const seedWorkspace = db.prepare(`
+    INSERT OR IGNORE INTO agent_workspaces (
+      id, user_id, slug, name, description, category,
+      active_agent_ids_json, default_mode, review_mode,
+      preferred_provider_id, preferred_models_json, tool_permissions_json,
+      limits_json, custom_instructions, is_system, is_default, created_at, updated_at
+    ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, '{}', ?, ?, ?, 1, ?, ?, ?)
+  `);
+
+  const seededWorkspaces: Array<{
+    id: string;
+    slug: string;
+    name: string;
+    description: string;
+    category: string;
+    activeAgentIds: string[];
+    defaultMode: string;
+    reviewMode: string;
+    toolPermissions: string[];
+    limits: Record<string, number>;
+    customInstructions: string;
+    isDefault: number;
+  }> = [
+    {
+      id: 'ws-general-intelligence',
+      slug: 'general-intelligence',
+      name: 'General Intelligence',
+      description: 'Balanced adaptive orchestration: fast single-agent replies for simple queries, concurrent specialists when complexity demands it.',
+      category: 'general',
+      activeAgentIds: ['agent-architect', 'agent-researcher', 'agent-coder', 'agent-business', 'agent-creative', 'agent-analyst', 'agent-auditor'],
+      defaultMode: 'auto',
+      reviewMode: 'single',
+      toolPermissions: ['web_research', 'project_documents', 'project_tracker', 'memory_read', 'sa_compliance', 'visual_blocks'],
+      limits: { maxAgents: 4, maxConcurrentCalls: 3, maxBudgetUsd: 0.25, maxReviews: 2, maxDurationMs: 75000 },
+      customInstructions: '',
+      isDefault: 1,
+    },
+    {
+      id: 'ws-software-engineering',
+      slug: 'software-engineering',
+      name: 'Software Engineering',
+      description: 'Architecture, code generation, debugging, data modeling, and independent QA review.',
+      category: 'engineering',
+      activeAgentIds: ['agent-architect', 'agent-coder', 'agent-analyst', 'agent-auditor'],
+      defaultMode: 'parallel',
+      reviewMode: 'single',
+      toolPermissions: ['project_documents', 'project_tracker', 'memory_read', 'visual_blocks'],
+      limits: { maxAgents: 4, maxConcurrentCalls: 3, maxBudgetUsd: 0.30, maxReviews: 2, maxDurationMs: 85000 },
+      customInstructions: 'Prioritize secure, maintainable architecture, explicit edge cases, and accurate verification boundaries.',
+      isDefault: 0,
+    },
+    {
+      id: 'ws-research-intelligence',
+      slug: 'research-intelligence',
+      name: 'Research & Intelligence',
+      description: 'Multi-perspective research, quantitative validation, and strict source/claim auditing.',
+      category: 'research',
+      activeAgentIds: ['agent-architect', 'agent-researcher', 'agent-analyst', 'agent-auditor'],
+      defaultMode: 'parallel',
+      reviewMode: 'hybrid',
+      toolPermissions: ['web_research', 'project_documents', 'sa_compliance', 'memory_read', 'visual_blocks'],
+      limits: { maxAgents: 4, maxConcurrentCalls: 3, maxBudgetUsd: 0.30, maxReviews: 2, maxDurationMs: 85000 },
+      customInstructions: 'Ground insights in verifiable evidence, highlight uncertainties explicitly, and avoid unverified claims.',
+      isDefault: 0,
+    },
+    {
+      id: 'ws-business-entrepreneurship',
+      slug: 'business-entrepreneurship',
+      name: 'Business & Entrepreneurship',
+      description: 'Commercial strategy, ZAR financial modeling, South African CIPC/SARS/PPPFA compliance, and executive review.',
+      category: 'business',
+      activeAgentIds: ['agent-architect', 'agent-business', 'agent-analyst', 'agent-researcher', 'agent-auditor'],
+      defaultMode: 'parallel',
+      reviewMode: 'single',
+      toolPermissions: ['web_research', 'project_documents', 'project_tracker', 'sa_compliance', 'memory_read', 'visual_blocks'],
+      limits: { maxAgents: 4, maxConcurrentCalls: 3, maxBudgetUsd: 0.30, maxReviews: 2, maxDurationMs: 85000 },
+      customInstructions: 'Deliver decision-ready financial and operational plans tailored for practical South African and global execution.',
+      isDefault: 0,
+    },
+    {
+      id: 'ws-creative-studio',
+      slug: 'creative-studio',
+      name: 'Creative Studio',
+      description: 'Storytelling, brand messaging, structured visual briefs, and editorial quality check.',
+      category: 'creative',
+      activeAgentIds: ['agent-creative', 'agent-business', 'agent-auditor'],
+      defaultMode: 'auto',
+      reviewMode: 'single',
+      toolPermissions: ['memory_read', 'project_documents', 'visual_blocks'],
+      limits: { maxAgents: 3, maxConcurrentCalls: 2, maxBudgetUsd: 0.20, maxReviews: 1, maxDurationMs: 60000 },
+      customInstructions: 'Keep tone vivid, human, well-structured, and aligned with audience goals.',
+      isDefault: 0,
+    },
+    {
+      id: 'ws-education',
+      slug: 'education',
+      name: 'Education & Study Lab',
+      description: 'Adaptive teaching, concept breakdowns, quantitative step-by-step practice, flashcards, and quizzes.',
+      category: 'education',
+      activeAgentIds: ['agent-researcher', 'agent-creative', 'agent-analyst', 'agent-auditor'],
+      defaultMode: 'auto',
+      reviewMode: 'single',
+      toolPermissions: ['web_research', 'project_documents', 'memory_read', 'visual_blocks'],
+      limits: { maxAgents: 3, maxConcurrentCalls: 2, maxBudgetUsd: 0.20, maxReviews: 2, maxDurationMs: 65000 },
+      customInstructions: 'Adapt explanations to the learner level, verify math/concepts cleanly, and reinforce with interactive practice where helpful.',
+      isDefault: 0,
+    },
+  ];
+
+  for (const ws of seededWorkspaces) {
+    seedWorkspace.run(
+      ws.id,
+      ws.slug,
+      ws.name,
+      ws.description,
+      ws.category,
+      JSON.stringify(ws.activeAgentIds),
+      ws.defaultMode,
+      ws.reviewMode,
+      JSON.stringify(ws.toolPermissions),
+      JSON.stringify(ws.limits),
+      ws.customInstructions,
+      ws.isDefault,
+      now,
+      now
+    );
+  }
+
+  // Safely upgrade untouched built-in QA-enabled preset workspaces from maxReviews: 1 -> 2
+  const upgradeWsIds = [
+    'ws-general-intelligence',
+    'ws-software-engineering',
+    'ws-research-intelligence',
+    'ws-business-entrepreneurship',
+    'ws-education',
+  ];
+  for (const wsId of upgradeWsIds) {
+    const row = db
+      .prepare(`SELECT limits_json FROM agent_workspaces WHERE id = ? AND is_system = 1`)
+      .get(wsId) as { limits_json: string } | undefined;
+    if (row?.limits_json) {
+      try {
+        const parsedLimits = JSON.parse(row.limits_json) as Record<string, number>;
+        if (parsedLimits.maxReviews === 1) {
+          parsedLimits.maxReviews = 2;
+          db.prepare(`UPDATE agent_workspaces SET limits_json = ?, updated_at = ? WHERE id = ? AND is_system = 1`).run(
+            JSON.stringify(parsedLimits),
+            now,
+            wsId
+          );
+        }
+      } catch {
+        // leave unmodified on parse failure
+      }
+    }
   }
 }
 

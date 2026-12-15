@@ -86,7 +86,12 @@ export function recordProviderSuccess(providerId: ProviderId, latencyMs: number)
   s.cooldownUntilMs = null;
 }
 
-export function recordProviderFailure(providerId: ProviderId, errorSummary: string, tripImmediately = false): void {
+export function recordProviderFailure(
+  providerId: ProviderId,
+  errorSummary: string,
+  tripImmediately = false,
+  cooldownMs = COOLDOWN_MS
+): void {
   const s = getOrCreateState(providerId);
   s.totalRequests += 1;
   s.totalFailures += 1;
@@ -96,7 +101,7 @@ export function recordProviderFailure(providerId: ProviderId, errorSummary: stri
 
   if (tripImmediately || s.consecutiveFailures >= FAILURE_THRESHOLD || s.state === 'half_open') {
     s.state = 'open';
-    s.cooldownUntilMs = Date.now() + COOLDOWN_MS;
+    s.cooldownUntilMs = Date.now() + Math.max(1000, cooldownMs);
   }
 }
 

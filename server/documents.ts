@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import mammoth from 'mammoth';
 import { db, getSetting, uploadsRootDir } from './db.ts';
+import { confineUserFilePath } from './security/tenant-db.ts';
 
 export const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
@@ -70,22 +71,15 @@ export async function processAndStoreDocument(params: {
     throw new Error(`Unsupported file type (${ext || normalizedMime || 'unknown'}). Supported: PDF, DOCX, TXT, CSV, MD, JSON, PNG, JPG, WEBP.`);
   }
 
-  const userDir = path.resolve(uploadsRootDir, params.userId);
-  if (!userDir.startsWith(uploadsRootDir + path.sep)) {
-    throw new Error('Invalid user upload directory.');
-  }
-  if (!fs.existsSync(userDir)) {
-    fs.mkdirSync(userDir, { recursive: true });
-  }
-
   const docId = crypto.randomUUID();
   const storedFilename = `${docId}${ext || '.bin'}`;
-  const targetPath = path.resolve(userDir, storedFilename);
-  if (!targetPath.startsWith(userDir + path.sep)) {
-    throw new Error('Invalid target upload path.');
+  const targetPath = confineUserFilePath(uploadsRootDir, params.userId, storedFilename);
+  const userDir = path.dirname(targetPath);
+  if (!fs.existsSync(userDir)) {
+    fs.mkdirSync(userDir, { recursive: true, mode: 0o700 });
   }
 
-  fs.writeFileSync(targetPath, params.buffer);
+  fs.writeFileSync(targetPath, params.buffer, { mode: 0o600 });
 
   let extractedText = '';
   let summary = '';
@@ -163,21 +157,89 @@ function resolveEffectiveMime(ext: string, rawMime: string): string {
 
 export function readStoredDocumentBuffer(userId: string, storagePath: string): Buffer | null {
   if (!storagePath) return null;
-  const userDir = path.resolve(uploadsRootDir, userId);
-  const fullPath = path.resolve(userDir, storagePath);
-  if (!fullPath.startsWith(userDir + path.sep)) {
+  try {
+    const fullPath = confineUserFilePath(uploadsRootDir, userId, storagePath);
+    if (!fs.existsSync(fullPath)) return null;
+    return fs.readFileSync(fullPath);
+  } catch {
     return null;
   }
-  if (!fs.existsSync(fullPath)) return null;
-  return fs.readFileSync(fullPath);
 }
 
 export function deleteStoredDocumentFile(userId: string, storagePath: string | null): void {
   if (!storagePath) return;
-  const userDir = path.resolve(uploadsRootDir, userId);
-  const fullPath = path.resolve(userDir, storagePath);
-  if (!fullPath.startsWith(userDir + path.sep)) return;
-  if (fs.existsSync(fullPath)) {
-    fs.unlinkSync(fullPath);
+  try {
+    const fullPath = confineUserFilePath(uploadsRootDir, userId, storagePath);
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+    }
+  } catch {
+    // ignore invalid traversal path on cleanup
   }
 }
+
+export interface DocumentChunkMatch {
+  documentId: string;
+  filename: string;
+  chunkIndex: number;
+  chunkText: string;
+  score: number;
+}
+
+export function searchDocumentChunksForUser(params: {
+  userId: string;
+  query: string;
+  projectId?: string | null;
+  docIds?: string[];
+  limit?: number;
+}): DocumentChunkMatch[] {
+  const { userId, query, projectId, docIds, limit = 5 } = params;
+  if (!query || query.trim().length === 0) return [];
+
+  let sql = `SELECT id, filename, extracted_text FROM documents WHERE user_id = ? AND extracted_text IS NOT NULL AND extracted_text != ''`;
+  const sqlArgs: any[] = [userId];
+
+  if (projectId) {
+    sql += ` AND project_id = ?`;
+    sqlArgs.push(projectId);
+  }
+
+  const rows = db.prepare(sql).all(...sqlArgs) as Array<{ id: string; filename: string; extracted_text: string }>;
+  const queryTerms = query.toLowerCase().split(/\s+/).filter(Boolean);
+
+  const results: DocumentChunkMatch[] = [];
+
+  for (const row of rows) {
+    if (docIds && docIds.length > 0 && !docIds.includes(row.id)) {
+      continue;
+    }
+    const text = row.extracted_text || '';
+    const chunks = text.split(/\r?\n\r?|\.\s+/).filter((c) => c.trim().length > 10);
+    const effectiveChunks = chunks.length > 0 ? chunks : [text];
+
+    for (let i = 0; i < effectiveChunks.length; i++) {
+      const chunk = effectiveChunks[i];
+      const lowerChunk = chunk.toLowerCase();
+      let matchCount = 0;
+      for (const term of queryTerms) {
+        if (lowerChunk.includes(term)) {
+          matchCount++;
+        }
+      }
+      if (matchCount > 0 || queryTerms.length === 0) {
+        const score = matchCount / Math.max(1, queryTerms.length) + (lowerChunk.includes(query.toLowerCase()) ? 1 : 0);
+        results.push({
+          documentId: row.id,
+          filename: row.filename,
+          chunkIndex: i,
+          chunkText: chunk.trim(),
+          score,
+        });
+      }
+    }
+  }
+
+  results.sort((a, b) => b.score - a.score);
+  return results.slice(0, Math.max(1, limit));
+}
+

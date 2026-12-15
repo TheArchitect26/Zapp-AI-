@@ -12,3 +12,5 @@ coverage/
 .DS_Store
 android/
 .github/
+artifacts/
+apk-output/

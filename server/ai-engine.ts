@@ -14,10 +14,18 @@ export {
   validateExternalProviderUrl,
 } from './ai/registry.ts';
 export {
+  getProviderAdapter,
   logSystemError,
   runRoutedAIChat,
+  runRoutedAIGenerate,
   selectRoutingPlan,
+  selectRoutingPlanAsync,
 } from './ai/router.ts';
+export {
+  discoverOpenRouterModels,
+  resetOpenRouterDiscoveryCache,
+} from './ai/providers/openrouter-discovery.ts';
+export { getOrchestrationConfig } from './ai/config.ts';
 export { classifyRequest, optimizeConversationHistory } from './ai/classifier.ts';
 export {
   ProviderNotConfiguredError,

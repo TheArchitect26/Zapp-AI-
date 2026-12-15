@@ -4,7 +4,8 @@ import type { AttachedDocumentRow, ChatTurnInput, ComplexityTier, RequestClassif
 
 const CODE_SYNTAX_RE = /```[\s\S]*?```|\b(function|const|let|interface|class|def|async|await|SELECT\s+.+\s+FROM|CREATE\s+TABLE|import\s+.+\s+from)\b|[{};]=>|TypeError:|SyntaxError:|ReferenceError:|stack trace/gi;
 const CODING_CONCEPT_RE = /\b(code|bug|debug|refactor|typescript|javascript|python|sql|postgres|postgresql|api|endpoint|schema|algorithm|regex|docker|react|express|css|html|component|query|compile|lint|unit test|architecture|microservice)\b/gi;
-const REASONING_SIGNALS_RE = /\b(analy[sz]e|compare|evaluate|trade[- ]?off|strategy|step[- ]by[- ]step|audit|calculate|financial model|break[- ]even|compliance|contract|legal|legislation|popia|pppfa|sars|taxation|bbbee|root cause|architecture|prove|derive|verify)\b/gi;
+const REASONING_SIGNALS_RE = /\b(analy[sz]e|compare|evaluate|trade[- ]?off|strategy|step[- ]by[- ]step|audit|calculate|financial model|break[- ]even|compliance|contract|legal|legislation|popia|pppfa|sars|taxation|bbbee|root cause|architecture|prove|derive|verify|equation|math(?:ematics)?|probability|calculus)\b/gi;
+const EDUCATION_SIGNALS_RE = /\b(study|textbook|homework|assignment|exam|syllabus|curriculum|saqa|nqf|matric|explain how|teach me|concept|flashcard|quiz me|summarise chapter|summarize chapter|essay)\b/gi;
 const RESEARCH_SIGNALS_RE = /\b(latest|current|today|2025|2026|recent|news|price|exchange rate|fuel price|interest rate|repo rate|etender|deadline|closing date|live|lookup|search the web)\b/gi;
 
 export function classifyRequest(params: {
@@ -33,6 +34,7 @@ export function classifyRequest(params: {
   const codingSignalScore = codeSyntaxHits * 3 + codingConceptHits * 2 + (params.toolId === 'coding-assistant' ? 4 : 0);
 
   const reasoningHits = (text.match(REASONING_SIGNALS_RE) || []).length;
+  const educationHits = (text.match(EDUCATION_SIGNALS_RE) || []).length;
   const researchHits = (text.match(RESEARCH_SIGNALS_RE) || []).length;
 
   const isMultiPartPrompt =
@@ -45,7 +47,7 @@ export function classifyRequest(params: {
     taskType = 'vision';
     if (hasImages) signals.push('image-input');
     if (hasBinaryDocs) signals.push('pdf-binary-input');
-  } else if (params.webResearchRequested || params.presetId === 'zapp-research' || (researchHits >= 2 && text.length > 40)) {
+  } else if (params.webResearchRequested) {
     taskType = 'research';
     signals.push('web-research');
   } else if (codingSignalScore >= 4) {
@@ -63,6 +65,12 @@ export function classifyRequest(params: {
     signals.push(`reasoning-hits:${reasoningHits}`);
   } else {
     signals.push('general-conversational');
+  }
+  if (educationHits >= 1) {
+    signals.push('educational-study');
+  }
+  if (researchHits >= 2 && taskType === 'conversational') {
+    signals.push('timely-info');
   }
 
   let complexity: ComplexityTier = 'low';
@@ -103,7 +111,7 @@ export function classifyRequest(params: {
     requiresVision: hasImages,
     requiresBinaryDocuments: hasBinaryDocs,
     requiresTextDocuments: hasTextDocs,
-    requiresWebSearch: params.webResearchRequested || params.presetId === 'zapp-research',
+    requiresWebSearch: params.webResearchRequested,
     estimatedInputTokens,
     expectedOutputTokens,
     signals,

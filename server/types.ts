@@ -2,7 +2,20 @@ export type UserRole = 'user' | 'admin';
 export type PlanTier = 'free' | 'starter' | 'plus' | 'pro';
 export type LanguageCode = 'en' | 'zu' | 'xh' | 'af' | 'st' | 'tn';
 export type PresetId = 'zapp-fast' | 'zapp-reason' | 'zapp-research' | 'zapp-vision';
-export type ProviderId = 'gemini' | 'deepseek' | 'openrouter' | 'openai' | 'anthropic' | 'foundry' | 'qwen' | 'llama';
+export type ProviderId =
+  | 'gemini'
+  | 'deepseek'
+  | 'grok'
+  | 'openrouter'
+  | 'groq'
+  | 'openai'
+  | 'anthropic'
+  | 'foundry'
+  | 'qwen'
+  | 'llama'
+  | 'cloudflare'
+  | 'cohere'
+  | 'mistral';
 
 export type SubscriptionStatus = 'active' | 'past_due' | 'cancelled' | 'expired';
 export type LedgerTransactionType =
@@ -51,9 +64,24 @@ export interface SafeUser {
   last_login_at: string | null;
 }
 
+export type KnowledgeMode = 'live_data' | 'baseline_knowledge';
+
+export interface ComplianceReminder {
+  id: string;
+  keywordGroup: string;
+  title: string;
+  statute: string;
+  institutionName: string;
+  actionSummary: string;
+  disclaimer: string;
+}
+
 export interface Citation {
   title: string;
   url: string;
+  sourceName?: string;
+  accessedAt?: string;
+  isOfficialSa?: boolean;
   snippet?: string;
 }
 
@@ -87,3 +115,69 @@ export interface RoutingPreset {
   enable_search: number;
   updated_at: string;
 }
+
+export type TaskStatus = 'open' | 'in_progress' | 'done';
+
+export interface ProjectTask {
+  id: string;
+  user_id: string;
+  project_id: string | null;
+  conversation_id: string | null;
+  title: string;
+  status: TaskStatus;
+  owner_label: string | null;
+  due_date: string | null;
+  sort_order: number;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionHandoffSummary {
+  title: string;
+  generatedAt: string;
+  generatedAtSa: string;
+  completed: ProjectTask[];
+  outstanding: ProjectTask[];
+  nextSteps: string[];
+  responsiblePeople: Array<{ owner: string; openCount: number; doneCount: number }>;
+  markdownSummary: string;
+}
+
+export interface TrackerCommandResult {
+  executed: boolean;
+  action: 'added' | 'completed' | 'listed' | 'handoff' | null;
+  summary: string;
+  affectedTasks: ProjectTask[];
+  tasksSnapshot: ProjectTask[];
+  handoff?: SessionHandoffSummary;
+}
+
+export type ExportFormat = 'csv' | 'pdf' | 'json' | 'docx' | 'markdown' | 'txt';
+
+export interface RoutingSimulationResult {
+  winningCandidate: {
+    providerId: string;
+    modelId: string;
+    score: number;
+    reason: string;
+    estimatedCostUsd: number;
+  };
+  classification: {
+    taskType: string;
+    complexity: string;
+    sensitivity: string;
+    requiresTools: boolean;
+    requiresStructuredOutput: boolean;
+  };
+  candidatesEvaluated: Array<{
+    providerId: string;
+    modelId: string;
+    score: number;
+    reason: string;
+    disqualified?: boolean;
+    disqualificationReason?: string;
+  }>;
+}
+
+

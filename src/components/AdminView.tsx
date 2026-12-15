@@ -1,12 +1,15 @@
-import { KeyRound, Menu, RefreshCw, Shield } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Coins, KeyRound, Menu, RefreshCw, Search, Shield, X } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../lib/api';
 import { AdminBillingPanel, type AdminBillingData } from './AdminBillingPanel';
 import { AdminSimulatorPanel } from './AdminSimulatorPanel';
+import { AdminToolsMcpPanel } from './AdminToolsMcpPanel';
+import { AdminWorkspacesPanel } from './AdminWorkspacesPanel';
 
 interface AdminViewProps {
   onOpenMobileMenu: () => void;
   onRefreshModels: () => Promise<void>;
+  onRefreshUser?: () => Promise<void>;
 }
 
 interface AdminOverviewData {
@@ -144,13 +147,20 @@ interface AdminUserRow {
   last_login_at: string | null;
 }
 
-type AdminTab = 'routing' | 'billing' | 'simulator' | 'users' | 'telemetry' | 'controls';
+type AdminTab = 'routing' | 'tools' | 'workspaces' | 'billing' | 'simulator' | 'users' | 'telemetry' | 'controls';
 
-export function AdminView({ onOpenMobileMenu, onRefreshModels }: AdminViewProps) {
+export function AdminView({ onOpenMobileMenu, onRefreshModels, onRefreshUser }: AdminViewProps) {
   const [tab, setTab] = useState<AdminTab>('routing');
   const [overview, setOverview] = useState<AdminOverviewData | null>(null);
   const [billing, setBilling] = useState<AdminBillingData | null>(null);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [userSearch, setUserSearch] = useState('');
+  const [creditTargetUser, setCreditTargetUser] = useState<AdminUserRow | null>(null);
+  const [allocAmount, setAllocAmount] = useState('500');
+  const [allocBucket, setAllocBucket] = useState<'topup' | 'monthly'>('topup');
+  const [allocType, setAllocType] = useState<'promo_credit' | 'admin_adjustment' | 'refund'>('admin_adjustment');
+  const [allocReason, setAllocReason] = useState('Administrator credit allocation');
+  const [allocSaving, setAllocSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
@@ -199,6 +209,15 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels }: AdminViewProps)
     }
   };
 
+  const handleTestProvider = async (providerId: string) => {
+    try {
+      const res = await api.adminTestProvider(providerId);
+      flashStatus(`Provider ${providerId} test ${res.ok ? 'passed' : 'failed'} (${res.latencyMs}ms)${res.error ? `: ${res.error}` : ''}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Provider test failed.');
+    }
+  };
+
   const handleUpdateRouting = async (
     presetId: string,
     updates: {
@@ -236,6 +255,53 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels }: AdminViewProps)
       setIssuedCode({ email: res.email, code: res.resetCode });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to generate reset code.');
+    }
+  };
+
+  const openAllocateCredits = (target: AdminUserRow) => {
+    setErrorMsg('');
+    setCreditTargetUser(target);
+    setAllocAmount('500');
+    setAllocBucket('topup');
+    setAllocType('admin_adjustment');
+    setAllocReason('Administrator credit allocation');
+  };
+
+  const handleAllocateCredits = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!creditTargetUser) return;
+    const numericAmount = Math.round(Number(allocAmount));
+    const trimmedReason = allocReason.trim();
+    if (!Number.isFinite(numericAmount) || numericAmount === 0) {
+      setErrorMsg('Enter a valid non-zero credit amount (positive to add, negative to deduct).');
+      return;
+    }
+    if (trimmedReason.length < 3) {
+      setErrorMsg('Enter a brief reason (at least 3 characters) for the credit ledger.');
+      return;
+    }
+    setAllocSaving(true);
+    setErrorMsg('');
+    try {
+      const res = await api.adminAdjustCredits({
+        userId: creditTargetUser.id,
+        transactionType: allocType,
+        bucket: allocBucket,
+        amount: numericAmount,
+        reason: trimmedReason,
+      });
+      const email = creditTargetUser.email;
+      setCreditTargetUser(null);
+      await loadData();
+      if (onRefreshUser) {
+        await onRefreshUser();
+      }
+      const actionVerb = numericAmount > 0 ? `Allocated +${numericAmount.toLocaleString()}` : `Adjusted ${numericAmount.toLocaleString()}`;
+      flashStatus(`${actionVerb} credits for ${email} (new balance: ${res.summary.totalRemaining.toLocaleString()}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to allocate credits.');
+    } finally {
+      setAllocSaving(false);
     }
   };
 
@@ -348,6 +414,8 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels }: AdminViewProps)
           <div className="flex items-center gap-1 rounded-lg bg-zinc-200/70 dark:bg-zinc-900 p-1 w-full sm:w-fit max-w-full overflow-x-auto">
             {[
               { id: 'routing', label: 'Providers & Routing' },
+              { id: 'tools', label: 'Tools & MCP' },
+              { id: 'workspaces', label: 'Workspaces' },
               { id: 'billing', label: 'Billing & Revenue' },
               { id: 'simulator', label: 'Profitability Simulator' },
               { id: 'users', label: 'Users' },
@@ -373,6 +441,20 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels }: AdminViewProps)
             <div className="h-48 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] animate-pulse" />
           ) : (
             <>
+              {tab === 'tools' && (
+                <AdminToolsMcpPanel
+                  onFlashStatus={flashStatus}
+                  onError={setErrorMsg}
+                />
+              )}
+
+              {tab === 'workspaces' && (
+                <AdminWorkspacesPanel
+                  onFlashStatus={flashStatus}
+                  onError={setErrorMsg}
+                />
+              )}
+
               {tab === 'billing' && billing && (
                 <AdminBillingPanel
                   billing={billing}
@@ -444,17 +526,26 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels }: AdminViewProps)
                                 {p.available_models.join(', ')}
                               </td>
                               <td className="px-4 py-3 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleToggleProvider(p.id, p.is_enabled)}
-                                  className={`rounded-md px-2.5 py-1 text-xs font-medium border transition-colors ${
-                                    p.is_enabled
-                                      ? 'border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                                      : 'border-zinc-300 dark:border-zinc-700 text-zinc-500'
-                                  }`}
-                                >
-                                  {p.is_enabled ? 'Enabled' : 'Disabled'}
-                                </button>
+                                <div className="inline-flex items-center gap-2 justify-end">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleTestProvider(p.id)}
+                                    className="rounded-md border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                  >
+                                    Test
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleToggleProvider(p.id, p.is_enabled)}
+                                    className={`rounded-md px-2.5 py-1 text-xs font-medium border transition-colors ${
+                                      p.is_enabled
+                                        ? 'border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                                        : 'border-zinc-300 dark:border-zinc-700 text-zinc-500'
+                                    }`}
+                                  >
+                                    {p.is_enabled ? 'Enabled' : 'Disabled'}
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           ))}
@@ -710,76 +801,221 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels }: AdminViewProps)
               )}
 
               {tab === 'users' && (
-                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
-                        <tr>
-                          <th className="px-4 py-3 font-medium">User</th>
-                          <th className="px-4 py-3 font-medium">Role</th>
-                          <th className="px-4 py-3 font-medium">Plan Tier</th>
-                          <th className="px-4 py-3 font-medium text-right">Credits (Mo / Top-Up)</th>
-                          <th className="px-4 py-3 font-medium">Status</th>
-                          <th className="px-4 py-3 font-medium text-right">Reset Code</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                        {users.map((u) => (
-                          <tr key={u.id}>
-                            <td className="px-4 py-3">
-                              <p className="font-medium text-zinc-900 dark:text-zinc-100">{u.full_name}</p>
-                              <p className="text-zinc-500">{u.email}</p>
-                            </td>
-                            <td className="px-4 py-3">
-                              <select
-                                value={u.role}
-                                onChange={(e) => void handleUpdateUser(u.id, { role: e.target.value })}
-                                className="rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs"
-                              >
-                                <option value="user">user</option>
-                                <option value="admin">admin</option>
-                              </select>
-                            </td>
-                            <td className="px-4 py-3">
-                              <select
-                                value={u.plan_tier}
-                                onChange={(e) => void handleUpdateUser(u.id, { plan_tier: e.target.value })}
-                                className="rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs"
-                              >
-                                <option value="free">Free</option>
-                                <option value="starter">Starter</option>
-                                <option value="plus">Plus</option>
-                                <option value="pro">Pro</option>
-                              </select>
-                            </td>
-                            <td className="px-4 py-3 text-right font-mono tabular-nums text-zinc-700 dark:text-zinc-300">
-                              {(u.monthly_credits_remaining ?? 0).toLocaleString()} / {(u.monthly_credits_allocated ?? 100).toLocaleString()}
-                              {u.topup_credits_remaining ? ` (+${u.topup_credits_remaining.toLocaleString()})` : ''}
-                            </td>
-                            <td className="px-4 py-3">
-                              <select
-                                value={u.status}
-                                onChange={(e) => void handleUpdateUser(u.id, { status: e.target.value })}
-                                className="rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs"
-                              >
-                                <option value="active">active</option>
-                                <option value="suspended">suspended</option>
-                              </select>
-                            </td>
-                            <td className="px-4 py-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => void handleIssueReset(u.id)}
-                                className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                              >
-                                <KeyRound className="h-3 w-3" />
-                                <span>Issue code</span>
-                              </button>
-                            </td>
-                          </tr>
+                <div className="space-y-4">
+                  {creditTargetUser && (
+                    <form
+                      onSubmit={handleAllocateCredits}
+                      className="rounded-xl border border-blue-500/40 bg-white dark:bg-[#111114] p-5 space-y-4 shadow-sm"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <h3 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
+                            <Coins className="h-4 w-4 text-blue-500" />
+                            <span>Allocate Credits to {creditTargetUser.full_name}</span>
+                          </h3>
+                          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                            {creditTargetUser.email} · Current: {(creditTargetUser.monthly_credits_remaining ?? 0).toLocaleString()} monthly
+                            {creditTargetUser.topup_credits_remaining ? ` + ${creditTargetUser.topup_credits_remaining.toLocaleString()} top-up` : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setCreditTargetUser(null)}
+                          aria-label="Close credit allocation form"
+                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Quick amounts:</span>
+                        {[100, 250, 500, 1000, 5000].map((presetAmt) => (
+                          <button
+                            key={presetAmt}
+                            type="button"
+                            onClick={() => setAllocAmount(String(presetAmt))}
+                            className={`rounded-lg border px-2.5 py-1 text-xs font-mono transition-colors ${
+                              allocAmount === String(presetAmt)
+                                ? 'border-blue-500 bg-blue-500/15 text-blue-600 dark:text-blue-400 font-medium'
+                                : 'border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:border-blue-500/50'
+                            }`}
+                          >
+                            +{presetAmt.toLocaleString()}
+                          </button>
                         ))}
-                      </tbody>
-                    </table>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+                        <div>
+                          <label className="block text-[11px] text-zinc-500 mb-1">Credit Amount (+ or -)</label>
+                          <input
+                            type="number"
+                            required
+                            value={allocAmount}
+                            onChange={(e) => setAllocAmount(e.target.value)}
+                            className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-2 font-mono tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-zinc-500 mb-1">Credit Bucket</label>
+                          <select
+                            value={allocBucket}
+                            onChange={(e) => setAllocBucket(e.target.value as 'topup' | 'monthly')}
+                            className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-2"
+                          >
+                            <option value="topup">Bonus / Top-Up (90d)</option>
+                            <option value="monthly">Monthly Allowance</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-zinc-500 mb-1">Allocation Type</label>
+                          <select
+                            value={allocType}
+                            onChange={(e) =>
+                              setAllocType(e.target.value as 'promo_credit' | 'admin_adjustment' | 'refund')
+                            }
+                            className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-2"
+                          >
+                            <option value="admin_adjustment">Admin Allocation</option>
+                            <option value="promo_credit">Promotional Credit</option>
+                            <option value="refund">Credit Refund</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-zinc-500 mb-1">Audit Reason</label>
+                          <input
+                            type="text"
+                            required
+                            value={allocReason}
+                            onChange={(e) => setAllocReason(e.target.value)}
+                            placeholder="Reason for allocation"
+                            className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-2"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCreditTargetUser(null)}
+                          className="rounded-lg border border-zinc-300 dark:border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={allocSaving}
+                          className="rounded-lg bg-[#1F6FFF] hover:bg-blue-500 disabled:opacity-60 px-4 py-1.5 text-xs font-medium text-white transition-colors"
+                        >
+                          {allocSaving ? 'Allocating...' : 'Confirm Credit Allocation'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] overflow-hidden">
+                    <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+                      <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                        Registered Accounts ({users.length})
+                      </p>
+                      <div className="relative w-full sm:w-64">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-400" />
+                        <input
+                          type="text"
+                          value={userSearch}
+                          onChange={(e) => setUserSearch(e.target.value)}
+                          placeholder="Filter by name or email..."
+                          className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 pl-8 pr-3 py-1.5 text-xs"
+                        />
+                      </div>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
+                          <tr>
+                            <th className="px-4 py-3 font-medium">User</th>
+                            <th className="px-4 py-3 font-medium">Role</th>
+                            <th className="px-4 py-3 font-medium">Plan Tier</th>
+                            <th className="px-4 py-3 font-medium text-right">Credits (Mo / Top-Up)</th>
+                            <th className="px-4 py-3 font-medium">Status</th>
+                            <th className="px-4 py-3 font-medium text-right">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
+                          {users
+                            .filter((u) => {
+                              const q = userSearch.trim().toLowerCase();
+                              if (!q) return true;
+                              return u.email.toLowerCase().includes(q) || u.full_name.toLowerCase().includes(q);
+                            })
+                            .map((u) => (
+                              <tr key={u.id}>
+                                <td className="px-4 py-3">
+                                  <p className="font-medium text-zinc-900 dark:text-zinc-100">{u.full_name}</p>
+                                  <p className="text-zinc-500">{u.email}</p>
+                                </td>
+                                <td className="px-4 py-3">
+                                  <select
+                                    value={u.role}
+                                    onChange={(e) => void handleUpdateUser(u.id, { role: e.target.value })}
+                                    className="rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs"
+                                  >
+                                    <option value="user">user</option>
+                                    <option value="admin">admin</option>
+                                  </select>
+                                </td>
+                                <td className="px-4 py-3">
+                                  <select
+                                    value={u.plan_tier}
+                                    onChange={(e) => void handleUpdateUser(u.id, { plan_tier: e.target.value })}
+                                    className="rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs"
+                                  >
+                                    <option value="free">Free</option>
+                                    <option value="starter">Starter</option>
+                                    <option value="plus">Plus</option>
+                                    <option value="pro">Pro</option>
+                                  </select>
+                                </td>
+                                <td className="px-4 py-3 text-right font-mono tabular-nums text-zinc-700 dark:text-zinc-300">
+                                  {(u.monthly_credits_remaining ?? 0).toLocaleString()} / {(u.monthly_credits_allocated ?? 100).toLocaleString()}
+                                  {u.topup_credits_remaining ? ` (+${u.topup_credits_remaining.toLocaleString()})` : ''}
+                                </td>
+                                <td className="px-4 py-3">
+                                  <select
+                                    value={u.status}
+                                    onChange={(e) => void handleUpdateUser(u.id, { status: e.target.value })}
+                                    className="rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs"
+                                  >
+                                    <option value="active">active</option>
+                                    <option value="suspended">suspended</option>
+                                  </select>
+                                </td>
+                                <td className="px-4 py-3 text-right">
+                                  <div className="inline-flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => openAllocateCredits(u)}
+                                      className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-500/20"
+                                    >
+                                      <Coins className="h-3 w-3" />
+                                      <span>Allocate</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleIssueReset(u.id)}
+                                      className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                    >
+                                      <KeyRound className="h-3 w-3" />
+                                      <span>Reset code</span>
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 </div>
               )}

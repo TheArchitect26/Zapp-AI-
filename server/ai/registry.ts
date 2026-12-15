@@ -1,6 +1,7 @@
 import { db } from '../db.ts';
 import type { ProviderConfig, ProviderId, RoutingPreset } from '../types.ts';
 import { isProviderHealthy } from './health.ts';
+import { assertSafeExternalHttpsUrl, redactSecretsInText } from '../tools/security.ts';
 import type { ModelCapabilityInfo, ModelCapabilityRecord } from './types.ts';
 
 export function isProviderKeyConfigured(envVarName: string): boolean {
@@ -9,23 +10,7 @@ export function isProviderKeyConfigured(envVarName: string): boolean {
 }
 
 export function validateExternalProviderUrl(rawUrl: string): string {
-  const parsed = new URL(rawUrl.trim());
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Provider base URL must use HTTPS.');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '::1' ||
-    host.endsWith('.local') ||
-    host.startsWith('127.') ||
-    host.startsWith('10.') ||
-    host.startsWith('192.168.') ||
-    host === '169.254.169.254' ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-  ) {
-    throw new Error('Provider base URL cannot target loopback or private network addresses.');
-  }
+  const parsed = assertSafeExternalHttpsUrl(rawUrl);
   return parsed.toString().replace(/\/$/, '');
 }
 
@@ -47,11 +32,7 @@ export function sanitizeErrorMessage(err: unknown): string {
     }
     break;
   }
-  const cleaned = raw
-    .replace(/\s+/g, ' ')
-    .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_KEY]')
-    .replace(/sk-[0-9A-Za-z\-_]{16,}/g, '[REDACTED_KEY]')
-    .replace(/Bearer\s+[0-9A-Za-z.\-_]{16,}/gi, 'Bearer [REDACTED_KEY]')
+  const cleaned = redactSecretsInText(raw.replace(/\s+/g, ' '))
     .trim()
     .slice(0, 320);
 
@@ -91,7 +72,10 @@ export function getProviderCatalog(): Array<ProviderConfig & { configured: boole
   const rows = db.prepare(`SELECT * FROM ai_providers ORDER BY priority ASC`).all() as ProviderConfig[];
   return rows.map((r) => ({
     ...r,
-    configured: isProviderKeyConfigured(r.env_var_name) && (r.id !== 'foundry' || Boolean(r.base_url && r.base_url.trim())),
+    configured:
+      isProviderKeyConfigured(r.env_var_name) &&
+      (r.id !== 'foundry' || Boolean(r.base_url && r.base_url.trim())) &&
+      (r.id !== 'cloudflare' || Boolean(process.env.CLOUDFLARE_ACCOUNT_ID?.trim() && !process.env.CLOUDFLARE_ACCOUNT_ID.startsWith('MY_'))),
     available_models: JSON.parse(r.available_models_json || '[]') as string[],
   }));
 }

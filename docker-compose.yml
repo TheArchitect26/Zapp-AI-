@@ -6,6 +6,8 @@ services:
     image: zapp-ai:latest
     container_name: zapp-ai
     restart: unless-stopped
+    group_add:
+      - "65534"
     ports:
       - "${HOST_PORT:-3000}:8080"
     environment:
@@ -17,6 +19,7 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       AZURE_FOUNDRY_API_KEY: ${AZURE_FOUNDRY_API_KEY:-}
@@ -45,8 +48,63 @@ services:
       OZOW_PRIVATE_KEY: ${OZOW_PRIVATE_KEY:-}
       OZOW_API_KEY: ${OZOW_API_KEY:-}
       OZOW_TEST: ${OZOW_TEST:-false}
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: ${DATABASE_URL:-file:./data/zapp.db}
+      GROK_API_KEY: ${GROK_API_KEY:-}
+      GROK_BASE_URL: ${GROK_BASE_URL:-https://api.x.ai/v1}
+      GROK_MODEL: ${GROK_MODEL:-grok-3-mini-fast}
+      DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-gemini}
+      ENABLE_FREE_MODEL_ROUTING: ${ENABLE_FREE_MODEL_ROUTING:-true}
+      ALLOW_PAID_FALLBACK: ${ALLOW_PAID_FALLBACK:-false}
+      REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-30}
+      PROFILE_ANALYSIS_ENABLED: ${PROFILE_ANALYSIS_ENABLED:-true}
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
+      ELEVENLABS_VOICE_ID: ${ELEVENLABS_VOICE_ID:-}
+      ELEVENLABS_MODEL_ID: ${ELEVENLABS_MODEL_ID:-eleven_flash_v2_5}
+      MCY_HOOK_SIGNING_SECRET: ${MCY_HOOK_SIGNING_SECRET:-}
+      MCY_CIPC_HOOK_API_KEY: ${MCY_CIPC_HOOK_API_KEY:-}
+      MCY_CRM_HOOK_API_KEY: ${MCY_CRM_HOOK_API_KEY:-}
+      MCY_BOARD_HOOK_API_KEY: ${MCY_BOARD_HOOK_API_KEY:-}
+      MCY_WEBHOOK_SECRET: ${MCY_WEBHOOK_SECRET:-}
+      WHATSAPP_ENABLED: ${WHATSAPP_ENABLED:-true}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_BUSINESS_ACCOUNT_ID: ${WHATSAPP_BUSINESS_ACCOUNT_ID:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      WHATSAPP_API_VERSION: ${WHATSAPP_API_VERSION:-v21.0}
+      WHATSAPP_VOICE_REPLIES_ENABLED: ${WHATSAPP_VOICE_REPLIES_ENABLED:-false}
+      WHATSAPP_VOICE_MAX_CHARS: ${WHATSAPP_VOICE_MAX_CHARS:-900}
+      WHATSAPP_STT_PROVIDER: ${WHATSAPP_STT_PROVIDER:-auto}
+      SANDBOX_WORKER_URL: ${SANDBOX_WORKER_URL:-unix:///sandbox-sock/sandbox.sock}
+      SANDBOX_WORKER_TOKEN: ${SANDBOX_WORKER_TOKEN:-}
+      SANDBOX_REQUIRE_KERNEL_ISOLATION: ${SANDBOX_REQUIRE_KERNEL_ISOLATION:-true}
+      INTEGRATION_ENCRYPTION_KEY: ${INTEGRATION_ENCRYPTION_KEY:-}
+      INTEGRATION_ENCRYPTION_KEYS_PREVIOUS: ${INTEGRATION_ENCRYPTION_KEYS_PREVIOUS:-}
+      SECURITY_ALERT_WEBHOOK_URL: ${SECURITY_ALERT_WEBHOOK_URL:-}
+      BETA_STRICT_MODE: ${BETA_STRICT_MODE:-false}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      SERPER_API_KEY: ${SERPER_API_KEY:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      SLACK_CLIENT_ID: ${SLACK_CLIENT_ID:-}
+      SLACK_CLIENT_SECRET: ${SLACK_CLIENT_SECRET:-}
+      NOTION_CLIENT_ID: ${NOTION_CLIENT_ID:-}
+      NOTION_CLIENT_SECRET: ${NOTION_CLIENT_SECRET:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+      MICROSOFT_TENANT_ID: ${MICROSOFT_TENANT_ID:-common}
+      ASANA_CLIENT_ID: ${ASANA_CLIENT_ID:-}
+      ASANA_CLIENT_SECRET: ${ASANA_CLIENT_SECRET:-}
     volumes:
       - zapp_data:/app/data
+      - sandbox_sock:/sandbox-sock
+    depends_on:
+      - sandbox-worker
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
@@ -54,5 +112,32 @@ services:
       retries: 3
       start_period: 15s
 
+  sandbox-worker:
+    build:
+      context: .
+      dockerfile: sandbox-worker/Dockerfile
+    image: zapp-sandbox-worker:latest
+    container_name: zapp-sandbox-worker
+    restart: unless-stopped
+    network_mode: "none"
+    read_only: true
+    user: "65534:65534"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 32
+    mem_limit: 256m
+    cpus: 0.50
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    environment:
+      NODE_ENV: production
+      SANDBOX_SOCKET_PATH: /sandbox-sock/sandbox.sock
+      SANDBOX_WORKER_TOKEN: ${SANDBOX_WORKER_TOKEN:-}
+    volumes:
+      - sandbox_sock:/sandbox-sock
+
 volumes:
   zapp_data:
+  sandbox_sock:

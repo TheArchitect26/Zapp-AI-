@@ -1,10 +1,11 @@
 import {
   Archive,
+  Briefcase,
   Check,
   CreditCard,
   FolderKanban,
-  LogOut,
   MessageSquare,
+  MessageSquarePlus,
   MoreHorizontal,
   PanelLeftClose,
   Pencil,
@@ -20,9 +21,10 @@ import {
 import { useEffect, useState } from 'react';
 import type { ConversationItem, SafeUser } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
+import { SidebarFooter } from './SidebarFooter';
 import { ZappLogo } from './ZappLogo';
 
-export type WorkspaceSection = 'chat' | 'projects' | 'tools' | 'billing' | 'settings' | 'admin';
+export type WorkspaceSection = 'chat' | 'workspaces' | 'projects' | 'tools' | 'billing' | 'settings' | 'admin';
 
 interface SidebarProps {
   user: SafeUser;
@@ -97,27 +99,29 @@ export function Sidebar({
   };
 
   const navItems: Array<{ id: WorkspaceSection; label: string; icon: typeof MessageSquare }> = [
+    { id: 'workspaces', label: 'Workspaces', icon: Briefcase },
     { id: 'projects', label: 'Projects', icon: FolderKanban },
     { id: 'tools', label: 'AI Tools', icon: Sparkles },
     { id: 'billing', label: 'Plans & Usage', icon: CreditCard },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
+  // Show Admin strictly for admin users
   if (user.role === 'admin') {
     navItems.push({ id: 'admin', label: 'Admin', icon: Shield });
   }
 
   const sidebarContent = (
-    <aside className="flex h-full w-[272px] flex-col border-r border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#111114] text-zinc-900 dark:text-zinc-100">
-      {/* Top Brand + New Chat */}
-      <div className="flex items-center justify-between px-4 py-3.5 border-b border-zinc-200/80 dark:border-zinc-800/80">
+    <aside className="flex h-full w-[288px] flex-col border-r border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] text-[var(--zapp-text-primary)] pt-[env(safe-area-inset-top)]">
+      {/* Top Brand + Close/Collapse */}
+      <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--zapp-border)]">
         <button
           type="button"
           onClick={() => {
             onSelectSection('chat');
             onCloseMobile();
           }}
-          className="text-left focus-visible:outline-none"
+          className="text-left focus-visible:outline-none min-h-[44px] flex items-center"
         >
           <ZappLogo size={26} />
         </button>
@@ -125,7 +129,7 @@ export function Sidebar({
           type="button"
           onClick={onCloseMobile}
           aria-label="Close navigation menu"
-          className="lg:hidden inline-flex h-11 w-11 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          className="lg:hidden inline-flex h-11 w-11 items-center justify-center rounded-xl text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)] active:scale-95 transition-all"
         >
           <X className="h-5 w-5" />
         </button>
@@ -134,61 +138,88 @@ export function Sidebar({
           onClick={onToggleDesktopCollapse}
           aria-label="Collapse sidebar"
           title="Collapse sidebar"
-          className="hidden lg:inline-flex h-9 w-9 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          className="hidden lg:inline-flex h-10 w-10 items-center justify-center rounded-xl text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)] transition-colors"
         >
           <PanelLeftClose className="h-4 w-4" />
         </button>
       </div>
 
-      <div className="p-3 space-y-2.5">
+      <div className="p-4 space-y-2.5">
         <button
           type="button"
           onClick={() => {
             onNewChat();
             onCloseMobile();
           }}
-          className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 px-3.5 py-2.5 text-sm font-medium text-white transition-colors"
+          className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#1F6FFF] hover:bg-[#145ce0] px-4 py-2.5 text-[15px] font-medium text-white active:scale-[0.98] transition-all"
         >
           <Plus className="h-4 w-4" />
           <span>New chat</span>
         </button>
 
         <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-400" />
+          <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--zapp-text-muted)]" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder="Search conversations..."
             aria-label="Search conversations"
-            className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/90 pl-8 pr-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none"
+            className="w-full min-h-[44px] rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-elevated)] pl-9 pr-3 py-2 text-[14px] text-[var(--zapp-text-primary)] placeholder:text-[var(--zapp-text-muted)] focus:border-[#1F6FFF] focus:outline-none"
           />
         </div>
       </div>
 
       {/* Chat History List */}
-      <div className="flex-1 overflow-y-auto px-2.5 py-1">
-        <div className="flex items-center justify-between px-2 py-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+      <div className="flex-1 overflow-y-auto px-3 py-1">
+        <div className="flex items-center justify-between px-1 py-1.5 text-[13px] font-medium text-[var(--zapp-text-secondary)]">
           <span>{showArchived ? 'Archived chats' : 'Chat history'}</span>
           <button
             type="button"
             onClick={onToggleArchived}
-            className="text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors"
+            className="min-h-[32px] px-2 rounded-lg text-[13px] text-[var(--zapp-text-secondary)] hover:text-[var(--zapp-text-primary)] hover:bg-[var(--zapp-bg-elevated)] transition-colors"
           >
             {showArchived ? 'Active' : 'Archived'}
           </button>
         </div>
 
         {conversations.length === 0 ? (
-          <p className="px-2 py-4 text-xs text-zinc-500 dark:text-zinc-500">
-            {searchQuery
-              ? 'No matching conversations.'
-              : showArchived
-              ? 'No archived conversations.'
-              : 'Start a conversation to save your history.'}
-          </p>
+          <div className="mt-3 rounded-2xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-elevated)] p-4 text-center space-y-3">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[#1F6FFF]/15 text-[#1F6FFF]">
+              <MessageSquarePlus className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[14px] font-semibold text-[var(--zapp-text-primary)]">
+                {searchQuery
+                  ? 'No matching chats'
+                  : showArchived
+                  ? 'No archived chats'
+                  : 'No chats yet'}
+              </p>
+              <p className="mt-1 text-[13px] text-[var(--zapp-text-secondary)] leading-snug">
+                {searchQuery
+                  ? 'Try a different keyword.'
+                  : showArchived
+                  ? 'Archived threads will appear here.'
+                  : 'Ask anything or pick a workspace to begin.'}
+              </p>
+            </div>
+            {!searchQuery && !showArchived && (
+              <button
+                type="button"
+                onClick={() => {
+                  onNewChat();
+                  onCloseMobile();
+                }}
+                className="inline-flex w-full min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#1F6FFF] hover:bg-[#145ce0] px-3 py-2 text-[14px] font-medium text-white active:scale-[0.98] transition-all"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Start your first chat</span>
+              </button>
+            )}
+          </div>
         ) : (
-          <ul className="space-y-0.5">
+          <ul className="space-y-1">
             {conversations.map((conv) => {
               const isActive = activeSection === 'chat' && activeConversationId === conv.id;
               const isEditing = editingId === conv.id;
@@ -205,23 +236,23 @@ export function Sidebar({
                           if (e.key === 'Enter') void commitRename(conv.id);
                           if (e.key === 'Escape') setEditingId(null);
                         }}
-                        className="flex-1 min-w-0 rounded border border-blue-500 bg-white dark:bg-zinc-900 px-2 py-1 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                        className="flex-1 min-w-0 min-h-[40px] rounded-lg border border-[#1F6FFF] bg-[var(--zapp-bg-canvas)] px-2.5 py-1 text-[14px] text-[var(--zapp-text-primary)] focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => void commitRename(conv.id)}
                         aria-label="Save conversation title"
-                        className="p-1 text-emerald-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded"
+                        className="inline-flex h-10 w-10 items-center justify-center text-emerald-500 hover:bg-[var(--zapp-bg-elevated)] rounded-lg"
                       >
-                        <Check className="h-3.5 w-3.5" />
+                        <Check className="h-4 w-4" />
                       </button>
                     </div>
                   ) : (
                     <div
-                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-[13px] transition-colors ${
+                      className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[14px] transition-colors ${
                         isActive
-                          ? 'bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-50 font-medium'
-                          : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50'
+                          ? 'bg-[var(--zapp-bg-elevated)] text-[var(--zapp-text-primary)] font-medium'
+                          : 'text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)]/70 hover:text-[var(--zapp-text-primary)]'
                       }`}
                     >
                       <button
@@ -230,12 +261,12 @@ export function Sidebar({
                           onSelectConversation(conv);
                           onCloseMobile();
                         }}
-                        className="flex-1 min-w-0 flex items-center gap-2 text-left"
+                        className="flex-1 min-h-[40px] min-w-0 flex items-center gap-2.5 text-left"
                       >
                         {conv.is_pinned ? (
-                          <Pin className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                          <Pin className="h-4 w-4 shrink-0 text-[#1F6FFF]" />
                         ) : (
-                          <MessageSquare className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                          <MessageSquare className="h-4 w-4 shrink-0 opacity-70" />
                         )}
                         <span className="truncate">{conv.title}</span>
                       </button>
@@ -247,9 +278,9 @@ export function Sidebar({
                           e.stopPropagation();
                           setMenuOpenId(menuOpenId === conv.id ? null : conv.id);
                         }}
-                        className="shrink-0 rounded p-2 lg:p-1 text-zinc-400 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-700/70 hover:text-zinc-800 dark:hover:text-zinc-100 transition-opacity"
+                        className="shrink-0 inline-flex h-9 w-9 items-center justify-center rounded-lg text-[var(--zapp-text-muted)] opacity-100 lg:opacity-0 lg:group-hover:opacity-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-700/60 hover:text-[var(--zapp-text-primary)] transition-opacity"
                       >
-                        <MoreHorizontal className="h-4 w-4 lg:h-3.5 lg:w-3.5" />
+                        <MoreHorizontal className="h-4 w-4" />
                       </button>
                     </div>
                   )}
@@ -257,12 +288,12 @@ export function Sidebar({
                   {menuOpenId === conv.id && (
                     <div
                       onMouseLeave={() => setMenuOpenId(null)}
-                      className="absolute right-2 top-9 z-30 w-40 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 py-1 shadow-lg text-xs"
+                      className="absolute right-2 top-11 z-30 w-44 rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-sheet)] py-1 shadow-xl text-[13px]"
                     >
                       <button
                         type="button"
                         onClick={() => startRename(conv)}
-                        className="w-full flex items-center gap-2 px-3 py-2 text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 text-left text-[var(--zapp-text-primary)] hover:bg-[var(--zapp-bg-elevated)]"
                       >
                         <Pencil className="h-3.5 w-3.5" />
                         <span>Rename</span>
@@ -273,7 +304,7 @@ export function Sidebar({
                           setMenuOpenId(null);
                           await onTogglePin(conv);
                         }}
-                        className="w-full flex items-center gap-2 px-3 py-2 text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 text-left text-[var(--zapp-text-primary)] hover:bg-[var(--zapp-bg-elevated)]"
                       >
                         <Pin className="h-3.5 w-3.5" />
                         <span>{conv.is_pinned ? 'Unpin' : 'Pin'}</span>
@@ -284,7 +315,7 @@ export function Sidebar({
                           setMenuOpenId(null);
                           await onToggleArchive(conv);
                         }}
-                        className="w-full flex items-center gap-2 px-3 py-2 text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 text-left text-[var(--zapp-text-primary)] hover:bg-[var(--zapp-bg-elevated)]"
                       >
                         <Archive className="h-3.5 w-3.5" />
                         <span>{conv.is_archived ? 'Restore' : 'Archive'}</span>
@@ -295,7 +326,7 @@ export function Sidebar({
                           setMenuOpenId(null);
                           await onDeleteConversation(conv.id);
                         }}
-                        className="w-full flex items-center gap-2 px-3 py-2 text-left text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                        className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 text-left text-red-500 hover:bg-red-500/10"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         <span>Delete</span>
@@ -310,7 +341,7 @@ export function Sidebar({
       </div>
 
       {/* Workspace Navigation */}
-      <div className="border-t border-zinc-200 dark:border-zinc-800/80 px-2.5 py-2 space-y-0.5">
+      <div className="border-t border-[var(--zapp-border)] px-3 py-2 space-y-0.5">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = activeSection === item.id;
@@ -322,13 +353,13 @@ export function Sidebar({
                 onSelectSection(item.id);
                 onCloseMobile();
               }}
-              className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium transition-colors ${
+              className={`w-full min-h-[44px] flex items-center gap-3 rounded-xl px-3 py-2 text-[14px] font-medium transition-colors ${
                 active
-                  ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50'
-                  : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50 hover:text-zinc-900 dark:hover:text-zinc-100'
+                  ? 'bg-[var(--zapp-bg-elevated)] text-[var(--zapp-text-primary)]'
+                  : 'text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)]/70 hover:text-[var(--zapp-text-primary)]'
               }`}
             >
-              <Icon className={`h-4 w-4 ${active ? 'text-blue-500' : ''}`} />
+              <Icon className={`h-4 w-4 ${active ? 'text-[#1F6FFF]' : ''}`} />
               <span>{item.label}</span>
             </button>
           );
@@ -338,49 +369,13 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Account Footer */}
-      <div className="border-t border-zinc-200 dark:border-zinc-800/80 p-3 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => {
-            onSelectSection('settings');
-            onCloseMobile();
-          }}
-          className="flex items-center gap-2.5 min-w-0 text-left hover:opacity-85 transition-opacity"
-        >
-          <div className="h-8 w-8 rounded-lg bg-blue-600 text-white flex items-center justify-center text-xs font-semibold shrink-0">
-            {user.full_name
-              .split(' ')
-              .map((p) => p[0])
-              .join('')
-              .slice(0, 2)
-              .toUpperCase()}
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">{user.full_name}</p>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-              <span className="capitalize">
-                {user.plan_tier === 'free' ? 'Free plan' : `Zapp ${user.plan_tier}`}
-              </span>
-              {user.credits ? (
-                <span className="font-mono tabular-nums">
-                  {' '}· {user.credits.totalRemaining.toLocaleString()} credits
-                </span>
-              ) : null}
-              {user.role === 'admin' ? ' · Admin' : ''}
-            </p>
-          </div>
-        </button>
-        <button
-          type="button"
-          onClick={() => void onLogout()}
-          title="Sign out"
-          aria-label="Sign out"
-          className="h-9 w-9 inline-flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors shrink-0"
-        >
-          <LogOut className="h-4 w-4" />
-        </button>
-      </div>
+      {/* Account & Plan Footer */}
+      <SidebarFooter
+        user={user}
+        onSelectSection={onSelectSection}
+        onCloseMobile={onCloseMobile}
+        onLogout={onLogout}
+      />
     </aside>
   );
 

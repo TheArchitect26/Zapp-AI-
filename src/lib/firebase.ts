@@ -1,46 +1,84 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup } from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
   getFirestore,
-  initializeFirestore,
-  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
+const typedFirebaseConfig = firebaseConfig as typeof firebaseConfig & { firestoreDatabaseId?: string };
 
-function createFirestoreClient(): Firestore {
-  try {
-    return initializeFirestore(
-      app,
-      { experimentalForceLongPolling: true },
-      firebaseConfig.firestoreDatabaseId
-    );
-  } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
-  }
-}
-
-export const db = createFirestoreClient();
+export const db = typedFirebaseConfig.firestoreDatabaseId
+  ? getFirestore(app, typedFirebaseConfig.firestoreDatabaseId)
+  : getFirestore(app);
 export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 
-async function testConnection() {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return;
+export const WORKSPACE_SCOPES = [
+  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive.file',
+] as const;
+
+// Strictly in-memory OAuth access token cache: never stored in localStorage, sessionStorage, or DB.
+let cachedWorkspaceAccessToken: string | null = null;
+let cachedWorkspaceEmail: string | null = null;
+
+onAuthStateChanged(auth, (user) => {
+  if (!user) {
+    cachedWorkspaceAccessToken = null;
+    cachedWorkspaceEmail = null;
   }
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
+});
+
+export function getGoogleWorkspaceAccessToken(): string | null {
+  return cachedWorkspaceAccessToken;
 }
 
-void testConnection();
+export function getGoogleWorkspaceEmail(): string | null {
+  return cachedWorkspaceEmail;
+}
+
+export function clearGoogleWorkspaceAccessToken(): void {
+  cachedWorkspaceAccessToken = null;
+  cachedWorkspaceEmail = null;
+}
+
+export async function connectGoogleWorkspacePopup(): Promise<{
+  accessToken: string;
+  email: string;
+  scopes: string[];
+}> {
+  const workspaceProvider = new GoogleAuthProvider();
+  for (const scope of WORKSPACE_SCOPES) {
+    workspaceProvider.addScope(scope);
+  }
+  workspaceProvider.setCustomParameters({
+    prompt: 'consent',
+    include_granted_scopes: 'true',
+  });
+
+  const result = await signInWithPopup(auth, workspaceProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = credential?.accessToken;
+  if (!accessToken) {
+    throw new Error('Google did not return a Workspace OAuth access token. Please try again and allow permissions.');
+  }
+
+  cachedWorkspaceAccessToken = accessToken;
+  cachedWorkspaceEmail = result.user?.email || auth.currentUser?.email || 'Google Workspace';
+  return {
+    accessToken,
+    email: cachedWorkspaceEmail,
+    scopes: [...WORKSPACE_SCOPES],
+  };
+}
+
+// Firestore db and auth initialized successfully.
 
 export enum OperationType {
   CREATE = 'create',

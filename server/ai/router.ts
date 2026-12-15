@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import { db, getSetting } from '../db.ts';
-import type { PlanTier, PresetId, ProviderConfig, ProviderId, RoutingPreset } from '../types.ts';
+import type { KnowledgeMode, PlanTier, PresetId, ProviderConfig, ProviderId, RoutingPreset, RoutingSimulationResult } from '../types.ts';
 import { classifyRequest, optimizeConversationHistory } from './classifier.ts';
+import { getOrchestrationConfig } from './config.ts';
 import {
   clearModelCooldown,
   isModelHealthy,
@@ -11,9 +12,20 @@ import {
   recordProviderSuccess,
 } from './health.ts';
 import { anthropicProvider } from './providers/anthropic.ts';
+import { cloudflareProvider } from './providers/cloudflare.ts';
+import { cohereProvider } from './providers/cohere.ts';
 import { deepseekProvider } from './providers/deepseek.ts';
-import { geminiProvider } from './providers/gemini.ts';
+import { geminiProvider, isGeminiNativeSearchAvailable } from './providers/gemini.ts';
+import { grokProvider } from './providers/grok.ts';
 import { createOpenAICompatibleProvider } from './providers/openai-compatible.ts';
+import { performLiveWebSearch, type LiveWebSearchResult } from './web-search.ts';
+import {
+  discoverOpenRouterModels,
+  getCachedOpenRouterModels,
+  isOpenRouterModelEligibleForRouting,
+  markOpenRouterModelDeprecated,
+  type DiscoveredOpenRouterModel,
+} from './providers/openrouter-discovery.ts';
 import {
   calculateModelCostUsd,
   getModelCapabilities,
@@ -23,10 +35,12 @@ import {
 import {
   ProviderNotConfiguredError,
   ProviderRateLimitError,
+  ProviderUnavailableError,
   type AIProviderAdapter,
   type AttachedDocumentRow,
   type ChatTurnInput,
   type ModelCapabilityInfo,
+  type ProviderGenerateResult,
   type RequestClassification,
   type RoutingCandidate,
   type StreamCallbacks,
@@ -35,13 +49,22 @@ import {
 const ADAPTERS: Record<ProviderId, AIProviderAdapter> = {
   gemini: geminiProvider,
   deepseek: deepseekProvider,
+  grok: grokProvider,
   openrouter: createOpenAICompatibleProvider('openrouter'),
+  groq: createOpenAICompatibleProvider('groq'),
   openai: createOpenAICompatibleProvider('openai'),
   anthropic: anthropicProvider,
   foundry: createOpenAICompatibleProvider('foundry'),
   qwen: createOpenAICompatibleProvider('qwen'),
   llama: createOpenAICompatibleProvider('llama'),
+  cloudflare: cloudflareProvider,
+  cohere: cohereProvider,
+  mistral: createOpenAICompatibleProvider('mistral'),
 };
+
+export function getProviderAdapter(providerId: ProviderId): AIProviderAdapter {
+  return ADAPTERS[providerId];
+}
 
 // Prevent accidental duplicate double-clicks from issuing concurrent duplicate billable calls
 const inFlightRequests = new Map<string, number>();
@@ -167,17 +190,90 @@ function estimateCandidateCost(cap: ModelCapabilityInfo, classification: Request
   );
 }
 
+function buildDynamicOpenRouterCandidates(
+  existingCaps: ModelCapabilityInfo[],
+  openRouterProvider: (ProviderConfig & { configured: boolean }) | undefined,
+  discovered: DiscoveredOpenRouterModel[]
+): ModelCapabilityInfo[] {
+  if (!openRouterProvider || !openRouterProvider.is_enabled || !openRouterProvider.configured) {
+    return [];
+  }
+  const existingIds = new Set(
+    existingCaps.filter((c) => c.provider_id === 'openrouter').map((c) => c.model_id)
+  );
+  const now = new Date().toISOString();
+  const additions: ModelCapabilityInfo[] = [];
+
+  for (const m of discovered.filter((d) => d.isFree)) {
+    if (existingIds.has(m.id)) continue;
+    additions.push({
+      id: `openrouter:${m.id}`,
+      provider_id: 'openrouter',
+      model_id: m.id,
+      display_name: m.name || `OpenRouter ${m.id}`,
+      capabilities: ['chat', 'fast', 'coding', 'documents', ...(m.supportsVision ? ['vision'] : [])],
+      context_window: m.contextLength,
+      supports_vision: m.supportsVision ? 1 : 0,
+      supports_documents: 1,
+      supports_streaming: 1,
+      supports_search: 0,
+      coding_score: m.codingScore,
+      reasoning_score: m.reasoningScore,
+      speed_tier: 'fast',
+      cost_tier: 'economy',
+      input_cost_per_1m_usd: 0,
+      output_cost_per_1m_usd: 0,
+      is_enabled: 1,
+      updated_at: now,
+      provider_enabled: true,
+      provider_configured: true,
+      circuit_state: isProviderHealthy('openrouter') ? 'closed' : 'open',
+      available: isProviderHealthy('openrouter') && isModelHealthy('openrouter', m.id),
+    });
+    if (additions.length >= 6) break;
+  }
+
+  return additions;
+}
+
 function scoreCandidate(
   cap: ModelCapabilityInfo,
   classification: RequestClassification,
   preset: RoutingPreset,
   smartRoutingEnabled: boolean,
-  planTier: PlanTier = 'free'
+  planTier: PlanTier = 'free',
+  preferredProvider?: ProviderId,
+  isFreeEligible = false,
+  preferredModel?: string
 ): { score: number; reason: string } {
   const estCost = estimateCandidateCost(cap, classification);
+  const config = getOrchestrationConfig();
   const reasons: string[] = [];
 
+  const needsGeminiOnly = classification.requiresBinaryDocuments || classification.requiresWebSearch;
+  const enforceFreeTierGate =
+    planTier === 'free' &&
+    config.enableFreeModelRouting &&
+    !needsGeminiOnly &&
+    !classification.requiresVision;
+  const allowUserPreferenceBonus = !enforceFreeTierGate || isFreeEligible;
+
   if (!smartRoutingEnabled) {
+    if (enforceFreeTierGate && !isFreeEligible && cap.input_cost_per_1m_usd > 0.15) {
+      return { score: -400 - estCost * 1000, reason: 'free-tier-paid-blocked' };
+    }
+    if (
+      allowUserPreferenceBonus &&
+      preferredProvider &&
+      cap.provider_id === preferredProvider &&
+      preferredModel &&
+      cap.model_id === preferredModel
+    ) {
+      return { score: 1200, reason: 'explicit-model-preference' };
+    }
+    if (allowUserPreferenceBonus && preferredProvider && cap.provider_id === preferredProvider) {
+      return { score: 1100, reason: 'explicit-provider-preference' };
+    }
     if (cap.provider_id === preset.primary_provider_id && cap.model_id === preset.primary_model) {
       return { score: 1000, reason: 'preset-primary-pinned' };
     }
@@ -188,18 +284,28 @@ function scoreCandidate(
   }
 
   let score = 50;
+  const isEducational = classification.signals.includes('educational-study');
 
-  // Task-specific capability alignment
+  // Task-specific capability alignment + provider specialization
   if (classification.taskType === 'vision') {
     score += cap.supports_vision ? 40 : -500;
     score += cap.reasoning_score * 0.25;
-    reasons.push('vision-capable');
+    if (cap.provider_id === 'gemini') {
+      score += 24;
+      reasons.push('gemini-multimodal');
+    } else {
+      reasons.push('vision-capable');
+    }
   } else if (classification.taskType === 'research') {
     score += cap.supports_search ? 65 : 0;
     score += cap.reasoning_score * 0.2;
     if (cap.supports_search) reasons.push('live-search-grounding');
   } else if (classification.taskType === 'coding') {
     score += cap.coding_score * 0.85;
+    if (cap.provider_id === 'deepseek') {
+      score += 34;
+      reasons.push('deepseek-coding-specialist');
+    }
     if (classification.complexity === 'high' && preset.preset_id !== 'zapp-fast') {
       score += cap.reasoning_score * 0.35;
     } else if (cap.speed_tier === 'fast') {
@@ -208,6 +314,10 @@ function scoreCandidate(
     reasons.push(`coding:${cap.coding_score}`);
   } else if (classification.taskType === 'reasoning') {
     score += cap.reasoning_score * 0.9;
+    if (cap.provider_id === 'deepseek') {
+      score += 32;
+      reasons.push('deepseek-reasoning-specialist');
+    }
     if (classification.complexity === 'high' && cap.speed_tier === 'deliberate') {
       score += 8;
     }
@@ -215,16 +325,26 @@ function scoreCandidate(
   } else if (classification.taskType === 'document_analysis') {
     score += cap.reasoning_score * 0.55;
     score += cap.context_window >= 200000 ? 18 : 6;
+    if (cap.provider_id === 'gemini') {
+      score += 28;
+      reasons.push('gemini-long-context');
+    }
     reasons.push(`ctx:${Math.round(cap.context_window / 1000)}k`);
   } else {
-    // Conversational / general
+    // Conversational / educational / rapid Q&A
     score += cap.speed_tier === 'fast' ? 28 : cap.speed_tier === 'balanced' ? 14 : -10;
     score += cap.coding_score * 0.1 + cap.reasoning_score * 0.1;
+    if (isEducational && cap.provider_id === 'gemini') {
+      score += 30;
+      reasons.push('gemini-educational-specialist');
+    } else if (cap.provider_id === 'grok' && !isEducational) {
+      score += 28;
+      reasons.push('grok-fast-conversational');
+    }
     reasons.push(`speed:${cap.speed_tier}`);
   }
 
-  // Cost optimization weighting: strongly reward economy models on simple/standard work,
-  // and avoid unnecessary premium pricing whenever economical/standard models suffice.
+  // Cost optimization weighting
   const costPenaltyMultiplier =
     classification.complexity === 'low' ? 18 : classification.complexity === 'medium' ? 10 : 4;
   if (cap.cost_tier === 'economy') {
@@ -237,107 +357,228 @@ function scoreCandidate(
   }
   score -= Math.min(25, estCost * 1000 * (classification.complexity === 'low' ? 2.5 : 1));
 
-  // Unpaid (free tier) & simple conversational chats: prefer OpenRouter zero-cost models when configured
-  const isZeroCostModel = cap.input_cost_per_1m_usd === 0 && cap.output_cost_per_1m_usd === 0;
-  const needsGeminiOnly = classification.requiresBinaryDocuments || classification.requiresWebSearch;
+  // Unpaid (free tier) & free-model routing policy
   const isSimpleChat =
     !needsGeminiOnly &&
     !classification.requiresVision &&
     classification.complexity === 'low' &&
     (classification.taskType === 'conversational' || preset.preset_id === 'zapp-fast');
+  const geminiUnavailable = !isProviderHealthy('gemini');
 
-  if (cap.provider_id === 'openrouter' && isZeroCostModel && !needsGeminiOnly && (!classification.requiresVision || cap.supports_vision)) {
+  if (
+    config.enableFreeModelRouting &&
+    isFreeEligible &&
+    !needsGeminiOnly &&
+    (!classification.requiresVision || cap.supports_vision)
+  ) {
     if (planTier === 'free') {
-      score += classification.complexity === 'low' ? 70 : 45;
-      reasons.push('free-tier-openrouter');
+      if (cap.provider_id === 'openrouter') {
+        score += cap.model_id === 'openrouter/free' ? 82 : 76;
+        reasons.push('free-tier-openrouter');
+      } else if (cap.provider_id === 'groq') {
+        score += cap.model_id === 'llama-3.3-70b-versatile' ? 74 : 66;
+        reasons.push('free-tier-groq');
+      } else {
+        score += 55;
+        reasons.push('free-tier-zero-cost');
+      }
     } else if (isSimpleChat) {
-      score += 38;
-      reasons.push('simple-chat-openrouter');
+      if (cap.provider_id === 'openrouter') {
+        score += 10;
+        reasons.push('simple-chat-openrouter');
+      } else if (cap.provider_id === 'groq') {
+        score += 8;
+        reasons.push('simple-chat-groq');
+      }
+    }
+  } else if (enforceFreeTierGate) {
+    if (
+      cap.provider_id === 'deepseek' ||
+      cap.provider_id === 'grok' ||
+      cap.provider_id === 'openai' ||
+      cap.provider_id === 'anthropic' ||
+      cap.provider_id === 'qwen' ||
+      cap.provider_id === 'foundry' ||
+      cap.provider_id === 'llama' ||
+      cap.provider_id === 'cloudflare' ||
+      cap.provider_id === 'cohere' ||
+      cap.provider_id === 'mistral' ||
+      !isFreeEligible
+    ) {
+      score -= cap.provider_id === 'gemini' ? 90 : 350;
+      reasons.push('free-tier-paid-deprioritized');
     }
   }
 
+  // If Gemini is out/rate-limited, prioritize OpenRouter free models first, then Groq
+  if (geminiUnavailable) {
+    if (cap.provider_id === 'openrouter') {
+      score += isFreeEligible ? 45 : 35;
+      reasons.push('gemini-out-openrouter-first');
+    } else if (cap.provider_id === 'groq') {
+      score += 24;
+      reasons.push('gemini-out-groq-backup');
+    }
+  }
+
+  // Explicit user/request provider/model override (blocked onto paid providers for free-tier users)
+  if (allowUserPreferenceBonus) {
+    if (preferredModel && cap.model_id === preferredModel && (!preferredProvider || cap.provider_id === preferredProvider)) {
+      score += 75;
+      reasons.push('preferred-model');
+    } else if (preferredProvider && cap.provider_id === preferredProvider) {
+      score += 48;
+      reasons.push('preferred-provider');
+    } else if (cap.provider_id === config.defaultProvider) {
+      score += 6;
+    }
+  } else if (cap.provider_id === config.defaultProvider) {
+    score += 6;
+  }
+
   // Small tie-breaker bonus for admin-configured preset primary/fallback when equally strong
-  if (cap.provider_id === preset.primary_provider_id && cap.model_id === preset.primary_model) {
-    score += 4;
-  } else if (cap.provider_id === preset.fallback_provider_id && cap.model_id === preset.fallback_model) {
-    score += 2;
+  if (!enforceFreeTierGate || isFreeEligible) {
+    if (cap.provider_id === preset.primary_provider_id && cap.model_id === preset.primary_model) {
+      score += 4;
+    } else if (cap.provider_id === preset.fallback_provider_id && cap.model_id === preset.fallback_model) {
+      score += 2;
+    }
   }
 
   return { score: Number(score.toFixed(2)), reason: reasons.join(', ') };
 }
 
-export function selectRoutingPlan(params: {
+function buildRoutingCandidates(params: {
   presetId: PresetId;
   classification: RequestClassification;
   planTier?: PlanTier;
+  preferredProvider?: ProviderId;
+  preferredModel?: string;
+  discoveredOpenRouterModels?: DiscoveredOpenRouterModel[];
+  adapterOverrides?: Partial<Record<ProviderId, AIProviderAdapter>>;
 }): {
   candidates: RoutingCandidate[];
   preset: RoutingPreset;
   smartRoutingEnabled: boolean;
 } {
-  const preset = db.prepare(`SELECT * FROM model_routing WHERE preset_id = ?`).get(params.presetId) as RoutingPreset | undefined;
+  const preset = db
+    .prepare(`SELECT * FROM model_routing WHERE preset_id = ?`)
+    .get(params.presetId) as RoutingPreset | undefined;
   if (!preset) {
     throw new Error(`Unknown model preset: ${params.presetId}`);
   }
 
+  const config = getOrchestrationConfig();
   const providers = getProviderCatalog();
   const providerMap = new Map(providers.map((p) => [p.id, p]));
-  const capabilities = getModelCapabilities();
+  const baseCapabilities = getModelCapabilities();
+  const dynamicOrCaps = buildDynamicOpenRouterCandidates(
+    baseCapabilities,
+    providerMap.get('openrouter'),
+    params.discoveredOpenRouterModels || getCachedOpenRouterModels()
+  );
+  const capabilities = [...baseCapabilities, ...dynamicOrCaps];
   const smartRoutingEnabled = getSetting('feature_smart_routing', 'true') === 'true';
-
   const requiredTokens = params.classification.estimatedInputTokens + params.classification.expectedOutputTokens;
 
   const eligible: RoutingCandidate[] = [];
   for (const cap of capabilities) {
     if (!cap.is_enabled) continue;
     const prov = providerMap.get(cap.provider_id);
-    if (!prov || !prov.is_enabled || !prov.configured) continue;
+    if (!prov || !prov.is_enabled) continue;
+
+    const adapter = params.adapterOverrides?.[prov.id] || ADAPTERS[prov.id];
+    const isConfigured = prov.configured || Boolean(params.adapterOverrides?.[prov.id]?.checkAvailability(prov));
+    if (!isConfigured || !adapter) continue;
     if (!isProviderHealthy(prov.id)) continue;
     if (!isModelHealthy(prov.id, cap.model_id)) continue;
 
-    // Hard capability gates (never violate)
+    // Hard capability gates
     if (params.classification.requiresVision && !cap.supports_vision) continue;
     if (params.classification.requiresBinaryDocuments && cap.provider_id !== 'gemini') continue;
     if (requiredTokens > cap.context_window * 0.9) continue;
+
+    let isFreeEligible = cap.input_cost_per_1m_usd === 0 && cap.output_cost_per_1m_usd === 0;
+    if (cap.provider_id === 'openrouter') {
+      const check = isOpenRouterModelEligibleForRouting({
+        modelId: cap.model_id,
+        dbPromptCost: cap.input_cost_per_1m_usd,
+        dbCompletionCost: cap.output_cost_per_1m_usd,
+        allowPaidFallback: config.allowPaidFallback,
+        discoveredModels: params.discoveredOpenRouterModels,
+      });
+      if (!check.eligible) continue;
+      isFreeEligible = check.verifiedFree;
+    }
 
     const { score, reason } = scoreCandidate(
       cap,
       params.classification,
       preset,
       smartRoutingEnabled,
-      params.planTier || 'free'
+      params.planTier || 'free',
+      params.preferredProvider,
+      isFreeEligible,
+      params.preferredModel
     );
     eligible.push({
       capability: cap,
       provider: prov,
       score,
       estimatedCostUsd: estimateCandidateCost(cap, params.classification),
+      isFreeEligible,
       reason,
     });
   }
 
+  const enforceFreeTierPoolGate =
+    (params.planTier || 'free') === 'free' &&
+    config.enableFreeModelRouting &&
+    !params.classification.requiresBinaryDocuments &&
+    !params.classification.requiresWebSearch &&
+    !params.classification.requiresVision;
+
+  const hasFreeEligible = eligible.some((c) => c.isFreeEligible);
+  if (enforceFreeTierPoolGate && hasFreeEligible) {
+    for (let i = eligible.length - 1; i >= 0; i--) {
+      const c = eligible[i];
+      if (!c.isFreeEligible && c.provider.id !== 'gemini') {
+        eligible.splice(i, 1);
+      }
+    }
+  }
+
   eligible.sort((a, b) => b.score - a.score);
 
-  // If no candidate passed due to open circuit breakers or model cooldowns, allow recovery probe
+  // Recovery probe if all healthy circuit breakers are temporarily open
   if (eligible.length === 0) {
     const recoveryCaps = capabilities
       .filter((c) => {
         const prov = providerMap.get(c.provider_id);
-        return (
-          Boolean(c.is_enabled) &&
-          Boolean(prov?.is_enabled) &&
-          Boolean(prov?.configured) &&
-          (!params.classification.requiresVision || Boolean(c.supports_vision)) &&
-          (!params.classification.requiresBinaryDocuments || c.provider_id === 'gemini')
-        );
+        const adapterConfigured = Boolean(prov?.configured) || Boolean(params.adapterOverrides?.[c.provider_id]?.checkAvailability(prov!));
+        if (!c.is_enabled || !prov?.is_enabled || !adapterConfigured) return false;
+        if (params.classification.requiresVision && !c.supports_vision) return false;
+        if (params.classification.requiresBinaryDocuments && c.provider_id !== 'gemini') return false;
+        if (c.provider_id === 'openrouter') {
+          return isOpenRouterModelEligibleForRouting({
+            modelId: c.model_id,
+            dbPromptCost: c.input_cost_per_1m_usd,
+            dbCompletionCost: c.output_cost_per_1m_usd,
+            allowPaidFallback: config.allowPaidFallback,
+            discoveredModels: params.discoveredOpenRouterModels,
+          }).eligible;
+        }
+        return true;
       })
       .sort((a, b) => {
-        if (a.provider_id === preset.primary_provider_id && a.model_id === preset.primary_model) return -1;
-        if (b.provider_id === preset.primary_provider_id && b.model_id === preset.primary_model) return 1;
+        if (a.provider_id === 'openrouter' && b.provider_id !== 'openrouter') return -1;
+        if (b.provider_id === 'openrouter' && a.provider_id !== 'openrouter') return 1;
+        if (a.provider_id === 'groq' && b.provider_id !== 'groq') return -1;
+        if (b.provider_id === 'groq' && a.provider_id !== 'groq') return 1;
         return a.input_cost_per_1m_usd - b.input_cost_per_1m_usd;
       });
 
-    for (const cap of recoveryCaps.slice(0, 3)) {
+    for (const cap of recoveryCaps.slice(0, 4)) {
       const prov = providerMap.get(cap.provider_id);
       if (!prov) continue;
       eligible.push({
@@ -345,13 +586,12 @@ export function selectRoutingPlan(params: {
         provider: prov,
         score: 1,
         estimatedCostUsd: estimateCandidateCost(cap, params.classification),
+        isFreeEligible: cap.input_cost_per_1m_usd === 0 && cap.output_cost_per_1m_usd === 0,
         reason: 'circuit-recovery-probe',
       });
     }
   }
 
-  // Ensure provider-diverse fallback chain (up to 4 candidates) so OpenRouter / DeepSeek / Gemini
-  // remain available as fallbacks if the primary provider runs out of quota.
   const selectedCandidates: RoutingCandidate[] = [];
   const seenModelKeys = new Set<string>();
   const seenProviders = new Set<ProviderId>();
@@ -361,10 +601,31 @@ export function selectRoutingPlan(params: {
     selectedCandidates.push(top);
     seenModelKeys.add(`${top.provider.id}:${top.capability.model_id}`);
     seenProviders.add(top.provider.id);
+
+    if (top.provider.id === 'gemini') {
+      const openRouterFallback = eligible.find((c) => c.provider.id === 'openrouter');
+      if (openRouterFallback) {
+        selectedCandidates.push({
+          ...openRouterFallback,
+          reason: `${openRouterFallback.reason}, gemini-fallback-openrouter-first`,
+        });
+        seenModelKeys.add(`${openRouterFallback.provider.id}:${openRouterFallback.capability.model_id}`);
+        seenProviders.add('openrouter');
+      }
+      const groqFallback = eligible.find((c) => c.provider.id === 'groq');
+      if (groqFallback) {
+        selectedCandidates.push({
+          ...groqFallback,
+          reason: `${groqFallback.reason}, groq-free-fallback`,
+        });
+        seenModelKeys.add(`${groqFallback.provider.id}:${groqFallback.capability.model_id}`);
+        seenProviders.add('groq');
+      }
+    }
   }
 
   for (const cand of eligible) {
-    if (selectedCandidates.length >= 4) break;
+    if (selectedCandidates.length >= 6) break;
     const key = `${cand.provider.id}:${cand.capability.model_id}`;
     if (seenModelKeys.has(key) || seenProviders.has(cand.provider.id)) continue;
     selectedCandidates.push(cand);
@@ -373,7 +634,7 @@ export function selectRoutingPlan(params: {
   }
 
   for (const cand of eligible) {
-    if (selectedCandidates.length >= 4) break;
+    if (selectedCandidates.length >= 6) break;
     const key = `${cand.provider.id}:${cand.capability.model_id}`;
     if (seenModelKeys.has(key)) continue;
     selectedCandidates.push(cand);
@@ -387,10 +648,56 @@ export function selectRoutingPlan(params: {
   };
 }
 
+export function selectRoutingPlan(params: {
+  presetId: PresetId;
+  classification: RequestClassification;
+  planTier?: PlanTier;
+  preferredProvider?: ProviderId;
+  preferredModel?: string;
+  discoveredOpenRouterModels?: DiscoveredOpenRouterModel[];
+  adapterOverrides?: Partial<Record<ProviderId, AIProviderAdapter>>;
+}): {
+  candidates: RoutingCandidate[];
+  preset: RoutingPreset;
+  smartRoutingEnabled: boolean;
+} {
+  return buildRoutingCandidates(params);
+}
+
+export async function selectRoutingPlanAsync(params: {
+  presetId: PresetId;
+  classification: RequestClassification;
+  planTier?: PlanTier;
+  preferredProvider?: ProviderId;
+  preferredModel?: string;
+  adapterOverrides?: Partial<Record<ProviderId, AIProviderAdapter>>;
+}): Promise<{
+  candidates: RoutingCandidate[];
+  preset: RoutingPreset;
+  smartRoutingEnabled: boolean;
+}> {
+  const providers = getProviderCatalog();
+  const openRouterProv = providers.find((p) => p.id === 'openrouter');
+  let discovered = getCachedOpenRouterModels();
+
+  if (openRouterProv?.is_enabled && (openRouterProv.configured || params.adapterOverrides?.openrouter)) {
+    const discoveryResult = await discoverOpenRouterModels();
+    discovered = discoveryResult.models;
+  }
+
+  return buildRoutingCandidates({
+    ...params,
+    discoveredOpenRouterModels: discovered,
+  });
+}
+
 export async function runRoutedAIChat(params: {
   userId: string;
   planTier?: PlanTier;
   presetId: PresetId;
+  preferredProvider?: ProviderId;
+  preferredModel?: string;
+  bypassInFlightLock?: boolean;
   systemInstruction: string;
   saDomains: string[];
   history: ChatTurnInput[];
@@ -399,13 +706,18 @@ export async function runRoutedAIChat(params: {
   webResearchRequested: boolean;
   toolId?: string | null;
   signal?: AbortSignal;
+  adapterOverrides?: Partial<Record<ProviderId, AIProviderAdapter>>;
+  webSearchFn?: (query: string, signal?: AbortSignal) => Promise<LiveWebSearchResult>;
   callbacks: StreamCallbacks;
 }): Promise<void> {
-  const lockKey = acquireInFlightLock(params.userId, params.presetId, params.userMessage);
-  if (!lockKey) {
+  const lockKey = params.bypassInFlightLock
+    ? null
+    : acquireInFlightLock(params.userId, params.presetId, params.userMessage);
+  if (!params.bypassInFlightLock && !lockKey) {
     throw new Error('A matching request is already being processed. Please wait a moment.');
   }
 
+  const config = getOrchestrationConfig();
   const startedAt = Date.now();
   try {
     const classification = classifyRequest({
@@ -418,15 +730,18 @@ export async function runRoutedAIChat(params: {
       toolId: params.toolId,
     });
 
-    const { candidates, preset } = selectRoutingPlan({
+    const { candidates, preset } = await selectRoutingPlanAsync({
       presetId: params.presetId,
       classification,
       planTier: params.planTier,
+      preferredProvider: params.preferredProvider,
+      preferredModel: params.preferredModel,
+      adapterOverrides: params.adapterOverrides,
     });
 
     if (candidates.length === 0) {
       const allProviders = getProviderCatalog();
-      const anyConfigured = allProviders.some((p) => p.is_enabled && p.configured);
+      const anyConfigured = allProviders.some((p) => p.is_enabled && p.configured) || Boolean(params.adapterOverrides && Object.keys(params.adapterOverrides).length > 0);
       if (!anyConfigured) {
         throw new ProviderNotConfiguredError(
           preset.primary_provider_id,
@@ -434,12 +749,39 @@ export async function runRoutedAIChat(params: {
           'No AI provider API key is configured on the server yet.'
         );
       }
-      throw new Error('No capable AI engine is currently available for this request type. Please retry shortly.');
+      throw new ProviderUnavailableError(
+        preset.primary_provider_id,
+        'No eligible AI provider is currently available under current capability and free-tier routing policies.'
+      );
     }
 
-    const enableSearch = Boolean(preset.enable_search) || params.webResearchRequested;
+    const enableSearch = params.webResearchRequested;
     let lastError: unknown;
     let primaryFailedProvider: string | null = null;
+    let cachedLiveSearch: LiveWebSearchResult | null = null;
+
+    const resolveFallbackWebSearch = async (): Promise<LiveWebSearchResult> => {
+      if (cachedLiveSearch) return cachedLiveSearch;
+      if (params.adapterOverrides && !params.webSearchFn) {
+        cachedLiveSearch = {
+          executed: false,
+          query: params.userMessage,
+          contextBlock: '',
+          citations: [],
+          providersUsed: [],
+        };
+        return cachedLiveSearch;
+      }
+      const fn = params.webSearchFn || performLiveWebSearch;
+      cachedLiveSearch = await fn(params.userMessage, params.signal).catch(() => ({
+        executed: false,
+        query: params.userMessage,
+        contextBlock: '',
+        citations: [],
+        providersUsed: [],
+      }));
+      return cachedLiveSearch;
+    };
 
     for (let idx = 0; idx < candidates.length; idx++) {
       if (params.signal?.aborted) {
@@ -448,15 +790,35 @@ export async function runRoutedAIChat(params: {
 
       const candidate = candidates[idx];
       const { capability, provider, estimatedCostUsd, reason } = candidate;
-      const adapter = ADAPTERS[provider.id];
+      if (
+        reason !== 'circuit-recovery-probe' &&
+        (!isProviderHealthy(provider.id) || !isModelHealthy(provider.id, capability.model_id))
+      ) {
+        continue;
+      }
+      const adapter = params.adapterOverrides?.[provider.id] || ADAPTERS[provider.id];
       const isFallbackAttempt = idx > 0;
       const attemptStartedAt = Date.now();
       let emittedChunks = 0;
+      const hasOverrideAdapter = Boolean(params.adapterOverrides?.[provider.id]);
+      const canUseNativeGeminiSearch =
+        enableSearch &&
+        Boolean(capability.supports_search) &&
+        (provider.id !== 'gemini' || hasOverrideAdapter || isGeminiNativeSearchAvailable());
+
+      let fallbackSearchResult: LiveWebSearchResult | null = null;
+      if (enableSearch && !canUseNativeGeminiSearch) {
+        fallbackSearchResult = await resolveFallbackWebSearch();
+      }
+
+      const candidateHasLiveSearch =
+        canUseNativeGeminiSearch || Boolean(fallbackSearchResult?.executed);
 
       params.callbacks.onMeta({
         preset: preset.display_name,
         saDomains: params.saDomains,
-        searchActive: enableSearch && Boolean(capability.supports_search),
+        searchActive: candidateHasLiveSearch,
+        knowledgeMode: candidateHasLiveSearch ? 'live_data' : 'baseline_knowledge',
       });
 
       const trimmedHistory = optimizeConversationHistory(
@@ -474,20 +836,31 @@ export async function runRoutedAIChat(params: {
           ? 'MEDIUM'
           : 'LOW';
 
+      const effectiveSystemInstruction = fallbackSearchResult?.executed
+        ? `${params.systemInstruction}\n\n${fallbackSearchResult.contextBlock}`
+        : enableSearch && !canUseNativeGeminiSearch
+        ? `${params.systemInstruction}\n\n--- LIVE SEARCH UNAVAILABLE FOR THIS TURN ---\nLive web search could not execute on this attempt. Do NOT claim to have searched the web or fabricate URLs, tender closing dates, or live rates. Label factual guidance as [Baseline Knowledge] and note clearly that live web search is temporarily unavailable.\n--- END NOTICE ---`
+        : params.systemInstruction;
+
+      const baseTimeoutMs =
+        capability.speed_tier === 'deliberate' || effectiveThinking === 'HIGH'
+          ? Math.max(45000, config.requestTimeoutMs)
+          : config.requestTimeoutMs;
+
       try {
-        const result = await adapter.streamChat(
+        const result = await adapter.generateStream(
           {
             provider,
             model: capability.model_id,
             thinkingLevel: effectiveThinking,
-            enableSearch: enableSearch && Boolean(capability.supports_search),
-            systemInstruction: params.systemInstruction,
+            enableSearch: canUseNativeGeminiSearch,
+            systemInstruction: effectiveSystemInstruction,
             history: trimmedHistory,
             userMessage: params.userMessage,
             userId: params.userId,
             attachments: params.attachments,
             signal: params.signal,
-            timeoutMs: capability.speed_tier === 'deliberate' || effectiveThinking === 'HIGH' ? 45000 : 25000,
+            timeoutMs: baseTimeoutMs,
           },
           (text) => {
             emittedChunks += 1;
@@ -525,11 +898,28 @@ export async function runRoutedAIChat(params: {
           reasonSummary: isFallbackAttempt ? `fallback(${reason})` : reason,
         });
 
+        const mergedCitations = [...(result.citations || [])];
+        const seenUrls = new Set(mergedCitations.map((c) => c.url));
+        for (const c of fallbackSearchResult?.citations || []) {
+          if (!seenUrls.has(c.url)) {
+            seenUrls.add(c.url);
+            mergedCitations.push(c);
+          }
+        }
+        const searchExecuted = Boolean(result.searchExecuted) || Boolean(fallbackSearchResult?.executed);
+        const knowledgeMode: KnowledgeMode =
+          searchExecuted && mergedCitations.length > 0 ? 'live_data' : 'baseline_knowledge';
+
         params.callbacks.onDone({
           ...result,
+          citations: mergedCitations,
+          searchExecuted,
+          knowledgeMode,
           provider: provider.id,
           model: capability.model_id,
           latencyMs: Date.now() - startedAt,
+          costUsd: actualCostUsd,
+          costSource: result.promptTokens > 0 || result.completionTokens > 0 ? 'estimated' : 'estimated',
         });
         return;
       } catch (err) {
@@ -542,21 +932,70 @@ export async function runRoutedAIChat(params: {
         const lowerMsg = sanitizedMsg.toLowerCase();
         const isAuthOrConfigFailure =
           err instanceof ProviderNotConfiguredError ||
+          (err instanceof ProviderUnavailableError && (err.statusCode === 401 || err.statusCode === 403)) ||
           lowerMsg.includes('api_key_invalid') ||
-          lowerMsg.includes('permission_denied');
+          lowerMsg.includes('permission_denied') ||
+          lowerMsg.includes('invalid api key') ||
+          lowerMsg.includes('unauthorized');
 
-        if (err instanceof ProviderRateLimitError || lowerMsg.includes('timed out')) {
-          // Cool down only the failing model so sibling healthy models remain available
-          recordModelCooldown(provider.id, capability.model_id, 60_000);
+        const isAccountBalanceOrQuotaExhausted =
+          err instanceof ProviderRateLimitError &&
+          err.isHardQuota &&
+          provider.id !== 'gemini' &&
+          (err.statusCode === 402 ||
+            lowerMsg.includes('insufficient balance') ||
+            lowerMsg.includes('insufficient_quota') ||
+            lowerMsg.includes('exceeded your current quota') ||
+            lowerMsg.includes('billing'));
+
+        const isMissingOrDeprecatedModel =
+          (err instanceof ProviderUnavailableError && err.statusCode === 404) ||
+          lowerMsg.includes('404') ||
+          lowerMsg.includes('does not exist') ||
+          lowerMsg.includes('not found') ||
+          lowerMsg.includes('do not have access') ||
+          lowerMsg.includes('model_not_found') ||
+          lowerMsg.includes('deprecated');
+
+        if (isMissingOrDeprecatedModel) {
+          if (provider.id === 'openrouter') {
+            markOpenRouterModelDeprecated(capability.model_id);
+          }
+          recordModelCooldown(provider.id, capability.model_id, 15 * 60_000);
         }
 
-        if (err instanceof ProviderRateLimitError && err.isHardQuota) {
-          // Hard quota / balance exhaustion: immediately fail over to fallback providers (e.g. OpenRouter)
-          recordProviderFailure(provider.id, sanitizedMsg, true);
-        } else if (!(err instanceof ProviderNotConfiguredError) && !(err instanceof ProviderRateLimitError)) {
-          recordProviderFailure(provider.id, sanitizedMsg, isAuthOrConfigFailure);
-        } else if (isAuthOrConfigFailure && !(err instanceof ProviderNotConfiguredError)) {
-          recordProviderFailure(provider.id, sanitizedMsg, true);
+        if (
+          err instanceof ProviderRateLimitError ||
+          lowerMsg.includes('timed out') ||
+          lowerMsg.includes('503') ||
+          lowerMsg.includes('unavailable') ||
+          lowerMsg.includes('high demand')
+        ) {
+          const modelCooldownMs =
+            err instanceof ProviderRateLimitError && err.isHardQuota ? 5 * 60_000 : 60_000;
+          recordModelCooldown(provider.id, capability.model_id, modelCooldownMs);
+        }
+
+        const remainingHealthySameProvider = candidates
+          .slice(idx + 1)
+          .some(
+            (c) =>
+              c.provider.id === provider.id &&
+              isModelHealthy(c.provider.id, c.capability.model_id)
+          );
+
+        if (isAuthOrConfigFailure && !(err instanceof ProviderNotConfiguredError)) {
+          recordProviderFailure(provider.id, sanitizedMsg, true, 5 * 60_000);
+        } else if (isAccountBalanceOrQuotaExhausted) {
+          recordProviderFailure(provider.id, sanitizedMsg, true, 5 * 60_000);
+        } else if (err instanceof ProviderRateLimitError && err.isHardQuota && !remainingHealthySameProvider) {
+          recordProviderFailure(provider.id, sanitizedMsg, true, 5 * 60_000);
+        } else if (
+          !(err instanceof ProviderNotConfiguredError) &&
+          !(err instanceof ProviderRateLimitError) &&
+          !remainingHealthySameProvider
+        ) {
+          recordProviderFailure(provider.id, sanitizedMsg, false);
         }
 
         logSystemError({
@@ -578,7 +1017,6 @@ export async function runRoutedAIChat(params: {
           primaryFailedProvider = provider.id;
         }
 
-        // Never mix a second provider's stream onto partial tokens already sent to the client
         if (emittedChunks > 0) {
           logUsage({
             userId: params.userId,
@@ -640,3 +1078,150 @@ export async function runRoutedAIChat(params: {
     releaseInFlightLock(lockKey);
   }
 }
+
+export async function runRoutedAIGenerate(params: {
+  userId: string;
+  planTier?: PlanTier;
+  presetId: PresetId;
+  preferredProvider?: ProviderId;
+  preferredModel?: string;
+  bypassInFlightLock?: boolean;
+  systemInstruction: string;
+  saDomains: string[];
+  history: ChatTurnInput[];
+  userMessage: string;
+  attachments: AttachedDocumentRow[];
+  webResearchRequested: boolean;
+  toolId?: string | null;
+  signal?: AbortSignal;
+  adapterOverrides?: Partial<Record<ProviderId, AIProviderAdapter>>;
+  webSearchFn?: (query: string, signal?: AbortSignal) => Promise<LiveWebSearchResult>;
+}): Promise<
+  ProviderGenerateResult & {
+    searchExecuted: boolean;
+    knowledgeMode: KnowledgeMode;
+    provider: ProviderId;
+    model: string;
+    latencyMs: number;
+    costUsd?: number;
+    costSource?: 'reported' | 'estimated';
+  }
+> {
+  let finalResult:
+    | (ProviderGenerateResult & {
+        searchExecuted: boolean;
+        knowledgeMode: KnowledgeMode;
+        provider: ProviderId;
+        model: string;
+        latencyMs: number;
+        costUsd?: number;
+        costSource?: 'reported' | 'estimated';
+      })
+    | null = null;
+
+  await runRoutedAIChat({
+    ...params,
+    callbacks: {
+      onMeta: () => {},
+      onChunk: () => {},
+      onDone: (res) => {
+        finalResult = res;
+      },
+    },
+  });
+
+  if (!finalResult) {
+    throw new Error('AI generation completed without producing a response.');
+  }
+  return finalResult;
+}
+
+export function simulateRoutingDecision(params: {
+  presetId: PresetId;
+  taskPrompt: string;
+  planTier?: PlanTier;
+  preferredProvider?: ProviderId;
+  preferredModel?: string;
+}): RoutingSimulationResult {
+  const classification = classifyRequest({
+    presetId: params.presetId,
+    userMessage: params.taskPrompt,
+    history: [],
+    systemInstruction: '',
+    attachments: [],
+    webResearchRequested: false,
+  });
+
+  const routing = selectRoutingPlan({
+    presetId: params.presetId,
+    classification,
+    planTier: params.planTier || 'free',
+    preferredProvider: params.preferredProvider,
+    preferredModel: params.preferredModel,
+  });
+
+  const candidatesEvaluated = routing.candidates.map((c) => ({
+    providerId: c.provider.id,
+    modelId: c.capability.model_id,
+    score: c.score,
+    reason: c.reason,
+    estimatedCostUsd: c.estimatedCostUsd,
+  }));
+
+  const winning = routing.candidates[0] || {
+    provider: { id: 'gemini' },
+    capability: { model_id: 'gemini-2.5-flash' },
+    score: 0,
+    reason: 'fallback',
+    estimatedCostUsd: 0,
+  };
+
+  return {
+    winningCandidate: {
+      providerId: winning.provider.id,
+      modelId: winning.capability.model_id,
+      score: winning.score,
+      reason: winning.reason,
+      estimatedCostUsd: winning.estimatedCostUsd,
+    },
+    classification: {
+      taskType: classification.taskType,
+      complexity: classification.complexity,
+      sensitivity: 'standard',
+      requiresTools: classification.requiresWebSearch || classification.requiresBinaryDocuments,
+      requiresStructuredOutput: false,
+    },
+    candidatesEvaluated,
+  };
+}
+
+export async function testProviderConnection(providerId: ProviderId): Promise<{ success: boolean; latencyMs: number; message: string }> {
+  const start = Date.now();
+  try {
+    const adapter = getProviderAdapter(providerId);
+    const providers = getProviderCatalog();
+    const prov = providers.find((p) => p.id === providerId);
+    if (!prov || !prov.configured) {
+      return { success: false, latencyMs: Date.now() - start, message: `Provider ${providerId} is not configured or missing API key.` };
+    }
+    if (!prov.is_enabled) {
+      return { success: false, latencyMs: Date.now() - start, message: `Provider ${providerId} is disabled in admin settings.` };
+    }
+    if (!adapter) {
+      return { success: false, latencyMs: Date.now() - start, message: `No adapter registered for ${providerId}.` };
+    }
+    const probe = await adapter.healthCheck(prov);
+    const healthy = probe.reachable && isProviderHealthy(providerId);
+    const latency = probe.latencyMs ?? (Date.now() - start);
+    return {
+      success: healthy,
+      latencyMs: latency,
+      message: healthy
+        ? `Successfully connected to ${providerId} (${latency}ms)`
+        : `Provider ${providerId} health check failed: ${probe.detail || probe.circuitState}`,
+    };
+  } catch (err) {
+    return { success: false, latencyMs: Date.now() - start, message: err instanceof Error ? err.message : 'Connection test failed.' };
+  }
+}
+

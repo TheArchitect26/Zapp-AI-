@@ -55,7 +55,7 @@ const TOPIC_KEYWORDS: Array<{ topic: string; keywords: string[] }> = [
   { topic: 'Education & Study', keywords: ['study', 'exam', 'assignment', 'nqf', 'saqa', 'nsfas', 'university', 'learn', 'explain'] },
 ];
 
-const BLOCKED_BRAND_PATTERN = /\b(gemini|deepseek|openrouter|openai|gpt-?\d*|claude|anthropic|qwen|llama|zapp auto)\b/i;
+const BLOCKED_BRAND_PATTERN = /\b(gemini|deepseek|openrouter|groq|grok|openai|gpt-?\d*|claude|anthropic|qwen|llama|zapp auto)\b/i;
 
 function normalizeText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
@@ -761,3 +761,16 @@ export function getAdaptivePromptContext(params: {
     crossThreadContext,
   };
 }
+
+export function scrubSensitiveSecretsAndPii(rawText: string): string {
+  const text = String(rawText || '');
+  return text
+    .replace(/\bAIza[0-9A-Za-z-_]{15,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bsk-[0-9A-Za-z-_]{20,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bcfut_[0-9A-Za-z-_]{20,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bghp_[0-9A-Za-z-_]{20,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/bearer\s+[0-9a-zA-Z._~+/-]{16,}/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/\b\d{13}\b/g, '[REDACTED_SA_ID]')
+    .replace(/\b(?:\d[ -]*){13,19}\b/g, '[REDACTED_CARD_NUMBER]');
+}
+
