@@ -49,6 +49,20 @@ export function enforceStrictDataPermissions(): void {
   }
 }
 
+function safeAddColumn(table: string, column: string, columnDef: string): void {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef};`);
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/duplicate column/i.test(msg)) {
+      throw err;
+    }
+  }
+}
+
 export function initDatabase(): void {
   enforceStrictDataPermissions();
   db.exec(`
@@ -114,13 +128,7 @@ export function initDatabase(): void {
     db.pragma('foreign_keys = ON');
   }
 
-  const userCols = db
-    .prepare(`PRAGMA table_info(users)`)
-    .all() as Array<{ name: string }>;
-  const userColSet = new Set(userCols.map((c) => c.name));
-  if (!userColSet.has('beta_access')) {
-    db.exec(`ALTER TABLE users ADD COLUMN beta_access INTEGER NOT NULL DEFAULT 0;`);
-  }
+  safeAddColumn('users', 'beta_access', 'INTEGER NOT NULL DEFAULT 0');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -840,19 +848,9 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_browser_sessions_user ON browser_sessions(user_id, updated_at DESC);
   `);
 
-  const toolPolicyCols = db
-    .prepare(`PRAGMA table_info(tool_policies)`)
-    .all() as Array<{ name: string }>;
-  const toolPolicyColSet = new Set(toolPolicyCols.map((c) => c.name));
-  if (!toolPolicyColSet.has('version')) {
-    db.exec(`ALTER TABLE tool_policies ADD COLUMN version TEXT NOT NULL DEFAULT '1.0.0';`);
-  }
-  if (!toolPolicyColSet.has('timeout_ms')) {
-    db.exec(`ALTER TABLE tool_policies ADD COLUMN timeout_ms INTEGER NOT NULL DEFAULT 15000;`);
-  }
-  if (!toolPolicyColSet.has('updated_by')) {
-    db.exec(`ALTER TABLE tool_policies ADD COLUMN updated_by TEXT;`);
-  }
+  safeAddColumn('tool_policies', 'version', "TEXT NOT NULL DEFAULT '1.0.0'");
+  safeAddColumn('tool_policies', 'timeout_ms', 'INTEGER NOT NULL DEFAULT 15000');
+  safeAddColumn('tool_policies', 'updated_by', 'TEXT');
 
   const existingWorkspacesTable = db
     .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_workspaces'`)
@@ -908,97 +906,31 @@ export function initDatabase(): void {
   }
 
   // Safe idempotent column additions on user_memories for cross-conversation reinforcement
-  const memoryCols = db
-    .prepare(`PRAGMA table_info(user_memories)`)
-    .all() as Array<{ name: string }>;
-  const memoryColSet = new Set(memoryCols.map((c) => c.name));
-  if (!memoryColSet.has('mention_count')) {
-    db.exec(`ALTER TABLE user_memories ADD COLUMN mention_count INTEGER NOT NULL DEFAULT 1;`);
-  }
-  if (!memoryColSet.has('confidence')) {
-    db.exec(`ALTER TABLE user_memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.75;`);
-  }
-  if (!memoryColSet.has('last_seen_at')) {
-    db.exec(`ALTER TABLE user_memories ADD COLUMN last_seen_at TEXT;`);
-  }
-  if (!memoryColSet.has('updated_at')) {
-    db.exec(`ALTER TABLE user_memories ADD COLUMN updated_at TEXT;`);
-  }
+  safeAddColumn('user_memories', 'mention_count', 'INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn('user_memories', 'confidence', 'REAL NOT NULL DEFAULT 0.75');
+  safeAddColumn('user_memories', 'last_seen_at', 'TEXT');
+  safeAddColumn('user_memories', 'updated_at', 'TEXT');
 
   // Safe idempotent column additions on conversations & messages for Phase 1 Research + Compliance
-  const convCols = db
-    .prepare(`PRAGMA table_info(conversations)`)
-    .all() as Array<{ name: string }>;
-  const convColSet = new Set(convCols.map((c) => c.name));
-  if (!convColSet.has('research_enabled')) {
-    db.exec(`ALTER TABLE conversations ADD COLUMN research_enabled INTEGER NOT NULL DEFAULT 0;`);
-  }
-  if (!convColSet.has('workspace_id')) {
-    db.exec(`ALTER TABLE conversations ADD COLUMN workspace_id TEXT DEFAULT 'ws-general-intelligence';`);
-  }
-  if (!convColSet.has('orchestration_mode')) {
-    db.exec(`ALTER TABLE conversations ADD COLUMN orchestration_mode TEXT DEFAULT 'auto';`);
-  }
+  safeAddColumn('conversations', 'research_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('conversations', 'workspace_id', "TEXT DEFAULT 'ws-general-intelligence'");
+  safeAddColumn('conversations', 'orchestration_mode', "TEXT DEFAULT 'auto'");
+  safeAddColumn('conversations', 'master_workspace_id', 'TEXT');
 
-  const msgCols = db
-    .prepare(`PRAGMA table_info(messages)`)
-    .all() as Array<{ name: string }>;
-  const msgColSet = new Set(msgCols.map((c) => c.name));
-  if (!msgColSet.has('knowledge_mode')) {
-    db.exec(`ALTER TABLE messages ADD COLUMN knowledge_mode TEXT NOT NULL DEFAULT 'baseline_knowledge';`);
-  }
-  if (!msgColSet.has('compliance_triggers_json')) {
-    db.exec(`ALTER TABLE messages ADD COLUMN compliance_triggers_json TEXT;`);
-  }
-  if (!msgColSet.has('orchestration_run_id')) {
-    db.exec(`ALTER TABLE messages ADD COLUMN orchestration_run_id TEXT;`);
-  }
+  safeAddColumn('messages', 'knowledge_mode', "TEXT NOT NULL DEFAULT 'baseline_knowledge'");
+  safeAddColumn('messages', 'compliance_triggers_json', 'TEXT');
+  safeAddColumn('messages', 'orchestration_run_id', 'TEXT');
 
-  const agentCols = db
-    .prepare(`PRAGMA table_info(agent_definitions)`)
-    .all() as Array<{ name: string }>;
-  const agentColSet = new Set(agentCols.map((c) => c.name));
-  if (!agentColSet.has('allowed_tool_ids_json')) {
-    db.exec(`ALTER TABLE agent_definitions ADD COLUMN allowed_tool_ids_json TEXT NOT NULL DEFAULT '[]';`);
-  }
-
-  // Safe idempotent structured_profile_json column for user_persona_profiles
-  const personaCols = db
-    .prepare(`PRAGMA table_info(user_persona_profiles)`)
-    .all() as Array<{ name: string }>;
-  const personaColSet = new Set(personaCols.map((c) => c.name));
-  if (!personaColSet.has('structured_profile_json')) {
-    db.exec(`ALTER TABLE user_persona_profiles ADD COLUMN structured_profile_json TEXT;`);
-  }
+  safeAddColumn('agent_definitions', 'allowed_tool_ids_json', "TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn('user_persona_profiles', 'structured_profile_json', 'TEXT');
 
   // Safe idempotent columns on tool_approvals for atomic single-use + workspace/task/args binding
-  const approvalCols = db
-    .prepare(`PRAGMA table_info(tool_approvals)`)
-    .all() as Array<{ name: string }>;
-  const approvalColSet = new Set(approvalCols.map((c) => c.name));
-  if (!approvalColSet.has('consumed_at')) {
-    db.exec(`ALTER TABLE tool_approvals ADD COLUMN consumed_at TEXT;`);
-  }
-  if (!approvalColSet.has('workspace_id')) {
-    db.exec(`ALTER TABLE tool_approvals ADD COLUMN workspace_id TEXT;`);
-  }
-  if (!approvalColSet.has('workspace_task_id')) {
-    db.exec(`ALTER TABLE tool_approvals ADD COLUMN workspace_task_id TEXT;`);
-  }
-  if (!approvalColSet.has('action_hash')) {
-    db.exec(`ALTER TABLE tool_approvals ADD COLUMN action_hash TEXT;`);
-  }
+  safeAddColumn('tool_approvals', 'consumed_at', 'TEXT');
+  safeAddColumn('tool_approvals', 'workspace_id', 'TEXT');
+  safeAddColumn('tool_approvals', 'workspace_task_id', 'TEXT');
+  safeAddColumn('tool_approvals', 'action_hash', 'TEXT');
 
-  if (!convColSet.has('master_workspace_id')) {
-    db.exec(`ALTER TABLE conversations ADD COLUMN master_workspace_id TEXT;`);
-  }
-  const docCols = db
-    .prepare(`PRAGMA table_info(documents)`)
-    .all() as Array<{ name: string }>;
-  const docColSet = new Set(docCols.map((c) => c.name));
-  if (!docColSet.has('master_workspace_id')) {
-    db.exec(`ALTER TABLE documents ADD COLUMN master_workspace_id TEXT;`);
-  }
+  safeAddColumn('documents', 'master_workspace_id', 'TEXT');
 
   // Persist consumed OAuth CSRF nonces across process restarts / instances
   db.exec(`

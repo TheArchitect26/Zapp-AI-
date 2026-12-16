@@ -3,11 +3,14 @@ import {
   BookmarkPlus,
   Check,
   ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   ExternalLink,
   FileText,
+  Globe,
   RotateCcw,
+  ShieldCheck,
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
@@ -27,6 +30,7 @@ import type {
   ModelPresetInfo,
   OrchestrationMode,
   OrchestrationRunSnapshot,
+  PastedContentItem,
   PresetId,
   ProjectItem,
   ProjectTask,
@@ -180,6 +184,107 @@ function getTimeGreeting(): string {
   return 'Good evening';
 }
 
+export function extractPastedContent(rawContent: string): {
+  displayText: string;
+  pastedItems: Array<{ id: string; title: string; content: string; lineCount: number; charCount: number }>;
+} {
+  const regex = /\[Pasted Content(?::\s*([^\]]+))?\]\n([\s\S]*?)\n\[End Pasted Content\]/g;
+  let match: RegExpExecArray | null;
+  const pastedItems: Array<{ id: string; title: string; content: string; lineCount: number; charCount: number }> = [];
+  let idx = 0;
+
+  while ((match = regex.exec(rawContent)) !== null) {
+    idx++;
+    const title = match[1]?.trim() || `Pasted text ${idx}`;
+    const content = match[2];
+    const lines = content.split('\n').length;
+    pastedItems.push({
+      id: `pasted-${idx}-${content.length}`,
+      title,
+      content,
+      lineCount: lines,
+      charCount: content.length,
+    });
+  }
+
+  const displayText = rawContent.replace(regex, '').trim();
+  return { displayText, pastedItems };
+}
+
+function PastedContentCard({
+  item,
+}: {
+  item: { id: string; title: string; content: string; lineCount: number; charCount: number };
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    navigator.clipboard.writeText(item.content);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const formattedSize =
+    item.charCount > 1024
+      ? `${(item.charCount / 1024).toFixed(1)} KB`
+      : `${item.charCount} chars`;
+
+  return (
+    <div className="w-full my-2 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 shadow-2xs overflow-hidden transition-all text-left">
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => setExpanded(!expanded)}
+        onKeyDown={(e) => e.key === 'Enter' && setExpanded(!expanded)}
+        className="flex items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60 transition-colors select-none"
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/15 text-blue-600 dark:text-blue-400 shrink-0">
+            <FileText className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-xs sm:text-[13px] text-zinc-900 dark:text-zinc-100 truncate">
+                {item.title}
+              </span>
+              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-100 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/60">
+                Pasted text
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+              {item.lineCount} lines · {formattedSize}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleCopy}
+            title="Copy pasted content"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors"
+          >
+            {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+          </button>
+          <div className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 dark:text-zinc-400">
+            {expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+          </div>
+        </div>
+      </div>
+
+      {expanded && (
+        <div className="border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-black/50 p-3">
+          <pre className="text-xs font-mono text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-all max-h-72 overflow-y-auto leading-relaxed select-text p-1">
+            {item.content}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ChatWorkspace({
   user,
   theme,
@@ -215,6 +320,7 @@ export function ChatWorkspace({
   const [input, setInput] = useState('');
   const [webSearchToggle, setWebSearchToggle] = useState(false);
   const [attachments, setAttachments] = useState<AttachmentMeta[]>([]);
+  const [pastedContents, setPastedContents] = useState<PastedContentItem[]>([]);
   const [uploading, setUploading] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
@@ -431,8 +537,17 @@ export function ChatWorkspace({
 
   const handleSend = async (overridePrompt?: string, overridePreset?: PresetId, regenerate = false, isRetry = false) => {
     const rawText = (overridePrompt ?? input).trim();
+    const activePasted = !overridePrompt && !regenerate && !isRetry ? pastedContents : [];
+    const pastedBlock =
+      activePasted.length > 0
+        ? activePasted
+            .map((p) => `[Pasted Content: ${p.title}]\n${p.content}\n[End Pasted Content]`)
+            .join('\n\n')
+        : '';
+
+    const combinedText = [rawText, pastedBlock].filter(Boolean).join('\n\n');
     const textToSend =
-      rawText ||
+      combinedText ||
       (!regenerate && !isRetry && attachments.length > 0
         ? attachments.some((a) => a.mime_type.startsWith('image/'))
           ? 'Analyze the attached image.'
@@ -479,10 +594,14 @@ export function ChatWorkspace({
         role: 'user',
         content: textToSend,
         attachments: [...attachments],
+        pasted_contents: activePasted.length > 0 ? [...activePasted] : undefined,
         created_at: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, optimisticUserMsg, streamingPlaceholder]);
-      if (!overridePrompt) setInput('');
+      if (!overridePrompt) {
+        setInput('');
+        setPastedContents([]);
+      }
     } else {
       setMessages((prev) => {
         const base =
@@ -1110,7 +1229,21 @@ export function ChatWorkspace({
                               )}
                             </div>
                           )}
-                          <p className="whitespace-pre-wrap">{msg.content}</p>
+                          {(() => {
+                            const { displayText, pastedItems } = extractPastedContent(msg.content);
+                            return (
+                              <>
+                                {pastedItems.length > 0 && (
+                                  <div className="mb-2 space-y-1.5">
+                                    {pastedItems.map((item) => (
+                                      <PastedContentCard key={item.id} item={item} />
+                                    ))}
+                                  </div>
+                                )}
+                                {displayText && <p className="whitespace-pre-wrap">{displayText}</p>}
+                              </>
+                            );
+                          })()}
                         </div>
                         {ts.short && (
                           <time
@@ -1232,54 +1365,82 @@ export function ChatWorkspace({
                         )}
 
                         {msg.citations && msg.citations.length > 0 && (
-                          <div className="mt-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] p-3">
-                            <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-2">
-                              Verified Web Sources ({msg.citations.length})
-                            </p>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div className="mt-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#111114] p-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                              <div className="flex items-center gap-2">
+                                <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                                  <ShieldCheck className="h-3.5 w-3.5" />
+                                </span>
+                                <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                                  Verified Web Findings ({msg.citations.length})
+                                </p>
+                              </div>
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 border border-emerald-500/20">
+                                <Globe className="h-3 w-3" />
+                                Live Verified Sources
+                              </span>
+                            </div>
+                            <div className="space-y-2.5">
                               {msg.citations.map((cite, cIdx) => {
                                 const safeHref = /^https?:\/\//i.test(cite.url || '') ? cite.url : null;
-                                const label = cite.sourceName || cite.title || cite.url;
+                                const sourceLabel = cite.sourceName || (() => {
+                                  try {
+                                    return new URL(cite.url).hostname.replace(/^www\./, '');
+                                  } catch {
+                                    return 'Verified Source';
+                                  }
+                                })();
                                 const accessedDate = formatAccessedDateSa(cite.accessedAt);
-                                if (!safeHref) {
-                                  return (
-                                    <span
-                                      key={`${cite.url}-${cIdx}`}
-                                      className="flex flex-col gap-0.5 rounded-md border border-zinc-200/80 dark:border-zinc-800 px-2.5 py-2 text-xs text-zinc-700 dark:text-zinc-300"
-                                    >
-                                      <span className="truncate font-medium">{label}</span>
-                                      {accessedDate && (
-                                        <span className="text-[11px] font-mono tabular-nums text-zinc-500">
-                                          Accessed {accessedDate}
-                                        </span>
-                                      )}
-                                    </span>
-                                  );
-                                }
+                                const titleText = cite.title || sourceLabel;
+
                                 return (
-                                  <a
+                                  <div
                                     key={`${cite.url}-${cIdx}`}
-                                    href={safeHref}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="flex items-start justify-between gap-2 rounded-md border border-zinc-200/80 dark:border-zinc-800 px-2.5 py-2 text-xs text-zinc-700 dark:text-zinc-300 hover:border-blue-500/60 hover:text-blue-600 dark:hover:text-blue-400 transition-colors min-w-0"
+                                    className="rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-3 transition-colors hover:border-blue-500/40"
                                   >
-                                    <div className="min-w-0 flex-1">
-                                      <div className="truncate font-medium">{label}</div>
-                                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                                        <span className="truncate max-w-[190px]">{safeHref}</span>
-                                        {accessedDate && (
-                                          <>
-                                            <span aria-hidden="true">·</span>
-                                            <span className="font-mono tabular-nums whitespace-nowrap">
-                                              Accessed {accessedDate}
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                                          <span className="inline-flex items-center gap-1 rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-700 dark:text-zinc-300">
+                                            [{cIdx + 1}] {sourceLabel}
+                                          </span>
+                                          <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                                            <Check className="h-3 w-3" /> Verified
+                                          </span>
+                                          {cite.isOfficialSa && (
+                                            <span className="inline-flex items-center rounded bg-blue-500/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400 border border-blue-500/20">
+                                              Official SA
                                             </span>
-                                          </>
-                                        )}
+                                          )}
+                                          {(cite.publishedAt || accessedDate) && (
+                                            <span className="text-[11px] font-mono tabular-nums text-zinc-400 dark:text-zinc-500">
+                                              {cite.publishedAt || `Checked ${accessedDate}`}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <h4 className="text-xs sm:text-[13px] font-semibold text-zinc-900 dark:text-zinc-100 leading-snug">
+                                          {titleText}
+                                        </h4>
                                       </div>
+                                      {safeHref && (
+                                        <a
+                                          href={safeHref}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          title={`Open source: ${safeHref}`}
+                                          className="inline-flex items-center gap-1 shrink-0 rounded-md border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                                        >
+                                          <span>Source</span>
+                                          <ExternalLink className="h-3 w-3" />
+                                        </a>
+                                      )}
                                     </div>
-                                    <ExternalLink className="h-3 w-3 mt-0.5 shrink-0 text-zinc-400" />
-                                  </a>
+                                    {cite.snippet && (
+                                      <p className="mt-1.5 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
+                                        {cite.snippet}
+                                      </p>
+                                    )}
+                                  </div>
                                 );
                               })}
                             </div>
@@ -1448,6 +1609,9 @@ export function ChatWorkspace({
         attachments={attachments}
         onUploadFiles={(e, isImagePicker) => void handleUploadFiles(e, isImagePicker)}
         onRemoveAttachment={handleRemoveAttachment}
+        pastedContents={pastedContents}
+        onAddPastedContent={(item) => setPastedContents((prev) => [...prev, item])}
+        onRemovePastedContent={(id) => setPastedContents((prev) => prev.filter((p) => p.id !== id))}
         errorBanner={errorBanner}
         errorAction={errorAction}
         selectedPreset={selectedPreset}

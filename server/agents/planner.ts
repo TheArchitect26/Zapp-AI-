@@ -82,6 +82,7 @@ export function determineEffectiveMode(params: {
   classification: RequestClassification;
   userMessage: string;
   activeSpecialists: AgentDefinition[];
+  webResearchRequested?: boolean;
 }): Exclude<OrchestrationMode, 'auto'> {
   const requested = params.requestedMode === 'auto' ? params.workspace.defaultMode : params.requestedMode;
   const specialistCount = params.activeSpecialists.filter((a) => a.id !== 'agent-auditor').length;
@@ -95,6 +96,22 @@ export function determineEffectiveMode(params: {
 
   // Adaptive 'auto' decision: keep simple conversational requests fast & cheap with Single Agent
   const text = params.userMessage.trim();
+
+  // Web search queries: Agent teams must be reserved for serious multi-domain projects,
+  // NOT every simple web lookup or information search! Keep on fast, direct 'single' path
+  // unless user prompt explicitly requests multi-domain cross-functional work.
+  const isWebSearch = Boolean(params.classification.requiresWebSearch || params.webResearchRequested);
+  if (isWebSearch) {
+    const isExplicitMultiDomainTeamWork =
+      MULTI_DOMAIN_RE.test(text) &&
+      text.length > 350 &&
+      /\b(team|agents|perspectives|comprehensive study|cross-functional|multidisciplinary|deep research project)\b/i.test(text);
+
+    if (!isExplicitMultiDomainTeamWork) {
+      return 'single';
+    }
+  }
+
   const isComplex =
     params.classification.complexity === 'high' ||
     (params.classification.complexity === 'medium' && (text.length > 220 || MULTI_DOMAIN_RE.test(text))) ||
@@ -450,13 +467,14 @@ export async function planOrchestrationTask(input: PlanTaskInput): Promise<PlanT
     classification,
     userMessage: input.userMessage,
     activeSpecialists: input.availableAgents,
+    webResearchRequested: input.webResearchRequested,
   });
 
   const requiresReview =
     effectiveMode === 'consensus' ||
     (input.workspace.reviewMode !== 'none' &&
       input.workspace.limits.maxReviews > 0 &&
-      (effectiveMode !== 'single' || input.classification.complexity === 'high' || input.workspace.reviewMode !== 'single'));
+      (effectiveMode !== 'single' || (input.classification.complexity === 'high' && input.workspace.reviewMode !== 'single')));
 
   // Fast heuristic plan for single-agent turns so simple chat adds zero planner latency/cost
   if (effectiveMode === 'single') {

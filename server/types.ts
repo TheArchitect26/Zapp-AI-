@@ -83,6 +83,7 @@ export interface Citation {
   accessedAt?: string;
   isOfficialSa?: boolean;
   snippet?: string;
+  publishedAt?: string;
 }
 
 export interface AttachmentRef {

@@ -17,6 +17,7 @@ export interface SandboxCapabilities {
   kernelPidNamespace: boolean;
   unprivilegedUidDrop: boolean;
   filesystemRootIsolated: boolean;
+  unshareFlags?: string[];
   platform: string;
   checkedAt: string;
   notes: string[];
@@ -321,6 +322,7 @@ export async function probeSandboxCapabilities(): Promise<SandboxCapabilities> {
       kernelPidNamespace: nsProbe.kernelPidNs,
       unprivilegedUidDrop: nsProbe.canDropToNobody,
       filesystemRootIsolated: false,
+      unshareFlags: nsProbe.unshareFlags,
       platform: process.platform,
       checkedAt: new Date().toISOString(),
       notes,

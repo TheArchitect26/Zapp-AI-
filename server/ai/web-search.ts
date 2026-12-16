@@ -500,6 +500,8 @@ export async function performLiveWebSearch(
       sourceName: item.sourceName,
       accessedAt,
       isOfficialSa: item.isOfficialSa,
+      snippet: item.snippet,
+      publishedAt: item.publishedAt,
     }));
 
     const lines = deduped.map(

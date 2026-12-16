@@ -1,5 +1,8 @@
 import {
   ArrowUp,
+  Check,
+  Copy,
+  Eye,
   FileText,
   Globe,
   Image as ImageIcon,
@@ -10,8 +13,8 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { useRef, type ChangeEvent, type KeyboardEvent, type RefObject } from 'react';
-import type { AttachmentMeta, PresetId } from '../types';
+import { useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent, type RefObject } from 'react';
+import type { AttachmentMeta, PastedContentItem, PresetId } from '../types';
 
 export interface SuggestionCardItem {
   title: string;
@@ -38,6 +41,9 @@ export interface ComposerProps {
   attachments: AttachmentMeta[];
   onUploadFiles: (e: ChangeEvent<HTMLInputElement>, isImagePicker: boolean) => void;
   onRemoveAttachment: (att: AttachmentMeta) => void;
+  pastedContents?: PastedContentItem[];
+  onAddPastedContent?: (item: PastedContentItem) => void;
+  onRemovePastedContent?: (id: string) => void;
   errorBanner: string;
   errorAction: { code?: string; canUseBasicAlternative?: boolean } | null;
   selectedPreset: PresetId;
@@ -70,6 +76,9 @@ export function Composer({
   attachments,
   onUploadFiles,
   onRemoveAttachment,
+  pastedContents = [],
+  onAddPastedContent,
+  onRemovePastedContent,
   errorBanner,
   errorAction,
   selectedPreset,
@@ -86,9 +95,44 @@ export function Composer({
 }: ComposerProps) {
   const docInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const [previewItem, setPreviewItem] = useState<PastedContentItem | null>(null);
+  const [previewCopied, setPreviewCopied] = useState(false);
 
-  const hasSendableContent = Boolean(input.trim() || attachments.length > 0);
+  const hasSendableContent = Boolean(input.trim() || attachments.length > 0 || pastedContents.length > 0);
   const canSend = hasSendableContent && !uploading && !streaming;
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const text = e.clipboardData.getData('text');
+    if (!text) return;
+    const lines = text.split('\n');
+    const lineCount = lines.length;
+    // Claude AI style: large paste (>= 350 chars or >= 6 lines) turns into Pasted Content chip
+    if (text.length >= 350 || lineCount >= 6) {
+      e.preventDefault();
+      const words = text.trim().split(/\s+/).filter(Boolean).length;
+      const firstLine = lines.find((l) => l.trim().length > 0)?.trim() || 'Pasted text';
+      const cleanTitle = firstLine.length > 40 ? `${firstLine.slice(0, 40)}...` : firstLine;
+      const newItem: PastedContentItem = {
+        id: `pasted-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: cleanTitle || 'Pasted text',
+        content: text,
+        charCount: text.length,
+        wordCount: words,
+        lineCount,
+        createdAt: new Date().toISOString(),
+      };
+      if (onAddPastedContent) {
+        onAddPastedContent(newItem);
+      }
+    }
+  };
+
+  const handleCopyPreview = () => {
+    if (!previewItem) return;
+    navigator.clipboard.writeText(previewItem.content);
+    setPreviewCopied(true);
+    setTimeout(() => setPreviewCopied(false), 2000);
+  };
 
   return (
     <div className="shrink-0 border-t border-[var(--zapp-border)] bg-[var(--zapp-bg-canvas)] px-4 sm:px-6 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
@@ -231,6 +275,50 @@ export function Composer({
           </div>
         )}
 
+        {/* Pasted Content Chips (Claude AI Style) */}
+        {pastedContents.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {pastedContents.map((item) => (
+              <div
+                key={item.id}
+                className="group inline-flex items-center gap-2 rounded-xl border border-blue-500/30 bg-blue-500/10 dark:bg-blue-500/15 pl-3 pr-1.5 py-1.5 text-[13px] text-zinc-900 dark:text-zinc-100 shadow-2xs hover:border-blue-500/50 transition-all"
+              >
+                <button
+                  type="button"
+                  onClick={() => setPreviewItem(item)}
+                  className="flex items-center gap-2 min-w-0 cursor-pointer text-left focus:outline-none"
+                  title="Click to view full pasted content"
+                >
+                  <div className="flex h-6 w-6 items-center justify-center rounded-md bg-blue-500/20 text-blue-600 dark:text-blue-400 shrink-0">
+                    <FileText className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="min-w-0 max-w-[190px] sm:max-w-[260px]">
+                    <p className="truncate font-medium text-blue-950 dark:text-blue-200 text-xs sm:text-[13px]">
+                      {item.title}
+                    </p>
+                    <p className="text-[11px] text-blue-700/80 dark:text-blue-300/80 font-mono tabular-nums">
+                      {item.wordCount} words · {item.lineCount} lines · {item.charCount > 1024 ? `${(item.charCount / 1024).toFixed(1)}KB` : `${item.charCount}B`}
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-blue-100 dark:bg-blue-900/40 text-blue-800 dark:text-blue-300">
+                    <Eye className="h-3 w-3" /> View
+                  </span>
+                </button>
+                {onRemovePastedContent && (
+                  <button
+                    type="button"
+                    onClick={() => onRemovePastedContent(item.id)}
+                    aria-label={`Remove ${item.title}`}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:text-red-500 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Composer Card */}
         <div className="rounded-2xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] p-2 focus-within:border-[#1F6FFF] transition-colors">
           <textarea
@@ -239,6 +327,7 @@ export function Composer({
             value={input}
             onChange={(e) => onChangeInput(e.target.value)}
             onKeyDown={onKeyDown}
+            onPaste={handlePaste}
             placeholder={listening ? 'Listening... speak now' : 'Message Zapp AI...'}
             aria-label="Message input"
             className="w-full resize-none bg-transparent px-3 py-2 text-[15px] leading-relaxed text-[var(--zapp-text-primary)] placeholder:text-[var(--zapp-text-muted)] focus:outline-none max-h-[180px]"
@@ -358,6 +447,72 @@ export function Composer({
           Zapp AI by Musa Connect Yield · Verify statutory, legal, and tender deadlines with official sources.
         </p>
       </div>
+
+      {/* Pasted Content Preview Modal */}
+      {previewItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="relative w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[var(--zapp-border)] px-4 py-3 bg-[var(--zapp-bg-canvas)]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/15 text-blue-600 dark:text-blue-400">
+                  <FileText className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-semibold text-sm text-[var(--zapp-text-primary)] truncate">
+                    {previewItem.title}
+                  </h3>
+                  <p className="text-[11px] text-[var(--zapp-text-muted)] font-mono tabular-nums">
+                    {previewItem.wordCount} words · {previewItem.lineCount} lines · {previewItem.charCount.toLocaleString()} characters
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopyPreview}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--zapp-border)] px-2.5 py-1 text-xs font-medium text-[var(--zapp-text-secondary)] hover:text-[var(--zapp-text-primary)] hover:bg-[var(--zapp-bg-elevated)] transition-colors"
+                >
+                  {previewCopied ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      <span className="text-emerald-500">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewItem(null)}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--zapp-text-muted)] hover:text-[var(--zapp-text-primary)] hover:bg-[var(--zapp-bg-elevated)] transition-colors"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 bg-zinc-50 dark:bg-black/40">
+              <pre className="text-xs font-mono text-[var(--zapp-text-primary)] whitespace-pre-wrap break-all leading-relaxed select-text font-normal">
+                {previewItem.content}
+              </pre>
+            </div>
+
+            <div className="flex items-center justify-end border-t border-[var(--zapp-border)] px-4 py-2.5 bg-[var(--zapp-bg-canvas)]">
+              <button
+                type="button"
+                onClick={() => setPreviewItem(null)}
+                className="rounded-xl bg-[#1F6FFF] hover:bg-[#145ce0] text-white px-4 py-1.5 text-xs font-medium transition-colors"
+              >
+                Close Preview
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

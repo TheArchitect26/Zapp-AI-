@@ -170,6 +170,8 @@ export interface Citation {
   sourceName?: string;
   accessedAt?: string;
   isOfficialSa?: boolean;
+  snippet?: string;
+  publishedAt?: string;
 }
 
 export interface AttachmentMeta {
@@ -181,6 +183,16 @@ export interface AttachmentMeta {
   previewUrl?: string;
 }
 
+export interface PastedContentItem {
+  id: string;
+  title: string;
+  content: string;
+  charCount: number;
+  wordCount: number;
+  lineCount: number;
+  createdAt: string;
+}
+
 export interface ChatMessage {
   id: string;
   conversation_id: string;
@@ -190,6 +202,7 @@ export interface ChatMessage {
   compliance_triggers?: ComplianceReminder[];
   citations?: Citation[];
   attachments?: AttachmentMeta[];
+  pasted_contents?: PastedContentItem[];
   orchestration_run_id?: string | null;
   orchestration_run?: OrchestrationRunSnapshot | null;
   feedback?: number;
