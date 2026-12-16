@@ -45,6 +45,54 @@ jobs:
           docker build -t zapp-ai:ci .
           docker build -t zapp-sandbox-worker:ci -f sandbox-worker/Dockerfile .
 
+      - name: Verify OS-level sandbox isolation in privileged Linux & isolated worker containers
+        run: |
+          # 1) Privileged Linux container check: kernel network namespaces (ENETUNREACH) + UID 65534 drop + 0600 EACCES
+          docker run --rm --user 0:0 --cap-add=SYS_ADMIN --security-opt apparmor=unconfined zapp-ai:ci \
+            node --experimental-strip-types -e "
+              import assert from 'node:assert/strict';
+              import fs from 'node:fs';
+              import { spawnSync } from 'node:child_process';
+              import { probeSandboxCapabilities, executeSandboxedCode } from './server/security/sandbox-runner.ts';
+              (async () => {
+                const caps = await probeSandboxCapabilities();
+                assert.equal(caps.kernelNetworkNamespace, true, caps.namespaceDiagnostic);
+                assert.equal(caps.unprivilegedUidDrop, true, caps.uidDropDiagnostic);
+                const secretFile = '/tmp/zapp-ci-secret.db';
+                fs.writeFileSync(secretFile, 'SECRET', { mode: 0o600 });
+                const rawRes = spawnSync('/usr/bin/unshare', [
+                  ...(caps.unshareFlags || ['--net', '--ipc', '--uts', '--pid', '--fork']),
+                  process.execPath, '-e',
+                  \"process.setgid(65534); process.setuid(65534); const fs=require('fs'); let dbReadCode='OK'; try{fs.readFileSync('/tmp/zapp-ci-secret.db');}catch(e){dbReadCode=e.code;} const net=require('net'); const s=net.connect(3000,'127.0.0.1'); s.on('error',e=>{console.log(JSON.stringify({uid:process.getuid(),netErr:e.code,dbReadCode}));process.exit(0);}); setTimeout(()=>process.exit(2),1000);\"
+                ], { encoding: 'utf8', timeout: 5000 });
+                assert.equal(rawRes.status, 0, rawRes.stderr);
+                const parsed = JSON.parse(rawRes.stdout);
+                assert.equal(parsed.uid, 65534);
+                assert.equal(parsed.netErr, 'ENETUNREACH');
+                assert.equal(parsed.dbReadCode, 'EACCES');
+                const js = await executeSandboxedCode({ language: 'javascript', code: 'return 21 * 2;', timeoutMs: 3000, userId: 'ci', toolId: 'js_sandbox' });
+                assert.equal(js.result, 42);
+                assert.equal(js.telemetry.kernelNetNs, true);
+                assert.equal(js.telemetry.uidDropped, true);
+                console.log('Privileged Linux container isolation verified:', JSON.stringify(parsed));
+              })();
+            "
+
+          # 2) Production sandbox-worker container check: --network=none, UID 65534:65534, read-only rootfs, no capabilities
+          docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true zapp-sandbox-worker:ci \
+            node -e "
+              const assert = require('node:assert/strict');
+              assert.equal(process.getuid(), 65534);
+              const net = require('node:net');
+              const s = net.connect(443, '1.1.1.1');
+              s.on('error', (err) => {
+                assert.equal(err.code, 'ENETUNREACH');
+                console.log('Sandbox worker isolation verified: uid=' + process.getuid() + ', netErr=' + err.code);
+                process.exit(0);
+              });
+              setTimeout(() => process.exit(2), 1500);
+            "
+
       - name: Upload CycloneDX SBOM artifact
         uses: actions/upload-artifact@v4
         with:

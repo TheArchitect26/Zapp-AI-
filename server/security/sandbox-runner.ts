@@ -18,6 +18,8 @@ export interface SandboxCapabilities {
   unprivilegedUidDrop: boolean;
   filesystemRootIsolated: boolean;
   unshareFlags?: string[];
+  namespaceDiagnostic?: string;
+  uidDropDiagnostic?: string;
   platform: string;
   checkedAt: string;
   notes: string[];
@@ -226,6 +228,8 @@ let cachedNamespaceProbe: {
   kernelPidNs: boolean;
   canDropToNobody: boolean;
   unshareFlags: string[];
+  namespaceDiagnostic: string;
+  uidDropDiagnostic: string;
 } | null = null;
 
 function probeLocalNamespaceSupport(): {
@@ -233,23 +237,45 @@ function probeLocalNamespaceSupport(): {
   kernelPidNs: boolean;
   canDropToNobody: boolean;
   unshareFlags: string[];
+  namespaceDiagnostic: string;
+  uidDropDiagnostic: string;
 } {
   if (cachedNamespaceProbe && Date.now() - cachedNamespaceProbe.checkedAt < 60_000) {
     return cachedNamespaceProbe;
   }
 
-  if (process.platform !== 'linux' || !fsSync.existsSync('/usr/bin/unshare')) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+  const isRoot = uid === 0;
+  const uidDropDiag = isRoot
+    ? 'Root UID 0 present; child processes can drop UID/GID to 65534 (nobody:nogroup).'
+    : `Process runs as unprivileged UID ${uid}; OS setuid/setgid(65534) drop requires root/CAP_SETUID or sandbox-worker sidecar.`;
+
+  if (process.platform !== 'linux') {
     cachedNamespaceProbe = {
       checkedAt: Date.now(),
       kernelNetNs: false,
       kernelPidNs: false,
       canDropToNobody: false,
       unshareFlags: [],
+      namespaceDiagnostic: `Host platform "${process.platform}" does not support Linux /usr/bin/unshare kernel namespaces.`,
+      uidDropDiagnostic: uidDropDiag,
     };
     return cachedNamespaceProbe;
   }
 
-  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  if (!fsSync.existsSync('/usr/bin/unshare')) {
+    cachedNamespaceProbe = {
+      checkedAt: Date.now(),
+      kernelNetNs: false,
+      kernelPidNs: false,
+      canDropToNobody: false,
+      unshareFlags: [],
+      namespaceDiagnostic: '/usr/bin/unshare utility is not installed on host.',
+      uidDropDiagnostic: uidDropDiag,
+    };
+    return cachedNamespaceProbe;
+  }
+
   const candidateFlags = isRoot
     ? ['--net', '--ipc', '--uts', '--pid', '--fork']
     : ['--user', '--net', '--ipc', '--uts', '--pid', '--fork'];
@@ -266,21 +292,28 @@ function probeLocalNamespaceSupport(): {
       { encoding: 'utf8', timeout: 2000, env: { PATH: '/usr/bin:/bin' } }
     );
     const netBlocked = res.status === 0 && (res.stdout || '').includes('ENETUNREACH');
+    const errReason = res.error?.message || (res.stderr || '').trim() || `exit status ${res.status ?? 'unknown'}`;
     cachedNamespaceProbe = {
       checkedAt: Date.now(),
       kernelNetNs: netBlocked,
       kernelPidNs: netBlocked,
       canDropToNobody: isRoot,
       unshareFlags: netBlocked ? candidateFlags : [],
+      namespaceDiagnostic: netBlocked
+        ? `Kernel namespaces verified via /usr/bin/unshare (${candidateFlags.join(' ')}).`
+        : `Kernel namespace probe failed for UID ${uid} (${candidateFlags.join(' ')}): ${errReason}. Runner lacks CAP_SYS_ADMIN or unprivileged userns permission.`,
+      uidDropDiagnostic: uidDropDiag,
     };
     return cachedNamespaceProbe;
-  } catch {
+  } catch (err) {
     cachedNamespaceProbe = {
       checkedAt: Date.now(),
       kernelNetNs: false,
       kernelPidNs: false,
       canDropToNobody: false,
       unshareFlags: [],
+      namespaceDiagnostic: `Kernel namespace probe threw error: ${err instanceof Error ? err.message : String(err)}`,
+      uidDropDiagnostic: uidDropDiag,
     };
     return cachedNamespaceProbe;
   }
@@ -300,6 +333,8 @@ export async function probeSandboxCapabilities(): Promise<SandboxCapabilities> {
       kernelPidNamespace: true,
       unprivilegedUidDrop: true,
       filesystemRootIsolated: true,
+      namespaceDiagnostic: 'Delegated to isolated remote sandbox-worker (network_mode: none, UID 65534:65534).',
+      uidDropDiagnostic: 'Enforced by remote sandbox-worker running as UID/GID 65534.',
       platform: process.platform,
       checkedAt: new Date().toISOString(),
       notes,
@@ -323,13 +358,15 @@ export async function probeSandboxCapabilities(): Promise<SandboxCapabilities> {
       unprivilegedUidDrop: nsProbe.canDropToNobody,
       filesystemRootIsolated: false,
       unshareFlags: nsProbe.unshareFlags,
+      namespaceDiagnostic: nsProbe.namespaceDiagnostic,
+      uidDropDiagnostic: nsProbe.uidDropDiagnostic,
       platform: process.platform,
       checkedAt: new Date().toISOString(),
       notes,
     };
   }
 
-  notes.push('No remote sandbox worker and Linux unshare network namespace unavailable on host.');
+  notes.push(nsProbe.namespaceDiagnostic);
   return {
     backend: 'process_restricted',
     remoteWorkerConfigured: false,
@@ -337,6 +374,8 @@ export async function probeSandboxCapabilities(): Promise<SandboxCapabilities> {
     kernelPidNamespace: false,
     unprivilegedUidDrop: false,
     filesystemRootIsolated: false,
+    namespaceDiagnostic: nsProbe.namespaceDiagnostic,
+    uidDropDiagnostic: nsProbe.uidDropDiagnostic,
     platform: process.platform,
     checkedAt: new Date().toISOString(),
     notes,

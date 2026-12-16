@@ -109,51 +109,20 @@ describe('Zapp AI Final Infrastructure Hardening & Controlled Beta Readiness', (
     }
   });
 
-  it('1. Proves OS-level sandbox network egress isolation (ENETUNREACH) and 0600 DB file isolation (EACCES)', async () => {
+  it('1a. Detects host sandbox capabilities, verifies 0600 DB permissions, and enforces JS/Python sandbox & timeouts', async () => {
     const caps = await probeSandboxCapabilities();
     assert.ok(['remote_worker', 'kernel_ns', 'process_restricted'].includes(caps.backend));
+    assert.ok(Array.isArray(caps.notes) && caps.notes.length > 0);
+    assert.ok(typeof caps.namespaceDiagnostic === 'string' && caps.namespaceDiagnostic.length > 0);
+    assert.ok(typeof caps.uidDropDiagnostic === 'string' && caps.uidDropDiagnostic.length > 0);
 
-    if (caps.kernelNetworkNamespace) {
-      // Raw socket attempt directly under the sandbox unshare flags
-      // bypassing Node VM / Python AST filters altogether — must fail at OS kernel layer!
-      const unshareFlags = caps.unshareFlags && caps.unshareFlags.length > 0
-        ? caps.unshareFlags
-        : (typeof process.getuid === 'function' && process.getuid() === 0
-            ? ['--net', '--ipc', '--uts', '--pid', '--fork']
-            : ['--user', '--net', '--ipc', '--uts', '--pid', '--fork']);
-
-      const rawNetRes = spawnSync(
-        '/usr/bin/unshare',
-        [
-          ...unshareFlags,
-          process.execPath,
-          '-e',
-          `if (typeof process.getuid === 'function' && process.getuid() === 0) {
-             try { process.setgid(65534); process.setuid(65534); } catch {}
-           }
-           const fs = require('fs');
-           let dbReadCode = 'READ_OK';
-           try { fs.readFileSync(${JSON.stringify(dbPath)}); } catch (e) { dbReadCode = e.code; }
-           const net = require('net');
-           const sock = net.connect(3000, '127.0.0.1');
-           sock.on('error', (err) => {
-             process.stdout.write(JSON.stringify({ uid: typeof process.getuid === 'function' ? process.getuid() : -1, netErr: err.code, dbReadCode }));
-             process.exit(0);
-           });
-           setTimeout(() => process.exit(2), 1000);`,
-        ],
-        { encoding: 'utf8', timeout: 3000 }
-      );
-      assert.equal(rawNetRes.status, 0, rawNetRes.stderr);
-      const parsed = JSON.parse(rawNetRes.stdout) as { uid: number; netErr: string; dbReadCode: string };
-      assert.equal(parsed.netErr, 'ENETUNREACH');
-      if (caps.unprivilegedUidDrop) {
-        assert.equal(parsed.uid, 65534);
-        assert.equal(parsed.dbReadCode, 'EACCES');
-      }
+    // Production DB and .vault_key must enforce 0600 owner-only permissions on POSIX
+    if (process.platform !== 'win32') {
+      const dbStat = fs.statSync(dbPath);
+      assert.equal(dbStat.mode & 0o777, 0o600, `Expected 0600 permissions on ${dbPath}`);
     }
 
-    // Also test real Python & JS execution through executeSandboxedCode + timeout termination
+    // Test real Python & JS execution through executeSandboxedCode + timeout termination
     const jsRes = await executeSandboxedCode({
       language: 'javascript',
       code: 'const vals = [10, 20, 30]; return vals.reduce((a,b)=>a+b, 0);',
@@ -186,6 +155,87 @@ describe('Zapp AI Final Infrastructure Hardening & Controlled Beta Readiness', (
 
     const logs = getRecentSandboxLogs(10);
     assert.ok(logs.some((l) => l.toolId === 'js_sandbox' && l.status === 'ok'));
+  });
+
+  it('1b. Proves OS-level Linux kernel namespace network egress isolation (ENETUNREACH)', async (t) => {
+    const caps = await probeSandboxCapabilities();
+    const requireStrictOsIsolation = process.env.CI_REQUIRE_OS_NAMESPACE_ISOLATION === 'true';
+
+    if (!caps.kernelNetworkNamespace) {
+      const reason = caps.namespaceDiagnostic || caps.notes.join(' ');
+      if (requireStrictOsIsolation) {
+        assert.fail(`CI_REQUIRE_OS_NAMESPACE_ISOLATION=true but OS namespaces are unavailable: ${reason}`);
+      }
+      t.skip(`OS-level kernel namespace isolation skipped on unprivileged/unsupported runner: ${reason}`);
+      return;
+    }
+
+    const unshareFlags = caps.unshareFlags || [];
+    assert.ok(unshareFlags.length > 0, 'Expected detected unshareFlags when kernelNetworkNamespace=true');
+
+    // Raw socket attempt directly under detected /usr/bin/unshare flags
+    // bypassing Node VM / Python AST filters altogether — must fail at OS kernel layer with ENETUNREACH!
+    const rawNetRes = spawnSync(
+      '/usr/bin/unshare',
+      [
+        ...unshareFlags,
+        process.execPath,
+        '-e',
+        `const net = require('net');
+         const sock = net.connect(3000, '127.0.0.1');
+         sock.on('error', (err) => {
+           process.stdout.write(JSON.stringify({ netErr: err.code }));
+           process.exit(0);
+         });
+         setTimeout(() => process.exit(2), 1000);`,
+      ],
+      { encoding: 'utf8', timeout: 3000 }
+    );
+    assert.equal(rawNetRes.status, 0, rawNetRes.stderr);
+    const parsed = JSON.parse(rawNetRes.stdout) as { netErr: string };
+    assert.equal(parsed.netErr, 'ENETUNREACH');
+  });
+
+  it('1c. Proves OS UID 65534 privilege drop & 0600 DB EACCES isolation in privileged Linux environments', async (t) => {
+    const caps = await probeSandboxCapabilities();
+    const requirePrivDrop = process.env.CI_REQUIRE_PRIVILEGED_UID_DROP === 'true';
+
+    if (!caps.unprivilegedUidDrop || !caps.kernelNetworkNamespace) {
+      const reason = `${caps.uidDropDiagnostic || 'No UID drop privilege'}; ${caps.namespaceDiagnostic || ''}`.trim();
+      if (requirePrivDrop) {
+        assert.fail(`CI_REQUIRE_PRIVILEGED_UID_DROP=true but UID 65534 drop is unavailable: ${reason}`);
+      }
+      t.skip(`OS UID 65534 EACCES isolation skipped on non-root runner: ${reason}`);
+      return;
+    }
+
+    const unshareFlags = caps.unshareFlags || ['--net', '--ipc', '--uts', '--pid', '--fork'];
+    const rawPrivRes = spawnSync(
+      '/usr/bin/unshare',
+      [
+        ...unshareFlags,
+        process.execPath,
+        '-e',
+        `process.setgid(65534);
+         process.setuid(65534);
+         const fs = require('fs');
+         let dbReadCode = 'READ_OK';
+         try { fs.readFileSync(${JSON.stringify(dbPath)}); } catch (e) { dbReadCode = e.code; }
+         const net = require('net');
+         const sock = net.connect(3000, '127.0.0.1');
+         sock.on('error', (err) => {
+           process.stdout.write(JSON.stringify({ uid: process.getuid(), netErr: err.code, dbReadCode }));
+           process.exit(0);
+         });
+         setTimeout(() => process.exit(2), 1000);`,
+      ],
+      { encoding: 'utf8', timeout: 3000 }
+    );
+    assert.equal(rawPrivRes.status, 0, rawPrivRes.stderr);
+    const parsed = JSON.parse(rawPrivRes.stdout) as { uid: number; netErr: string; dbReadCode: string };
+    assert.equal(parsed.uid, 65534);
+    assert.equal(parsed.netErr, 'ENETUNREACH');
+    assert.equal(parsed.dbReadCode, 'EACCES');
   });
 
   it('2. Verifies remote decoupled sandbox-worker HMAC authentication, anti-replay, execution & abort cleanup', async () => {
@@ -404,15 +454,42 @@ describe('Zapp AI Final Infrastructure Hardening & Controlled Beta Readiness', (
     assert.equal(capped.allowed, false);
     assert.equal(capped.code, 'BETA_DAILY_COST_CAP');
 
+    // Restore non-blocking thresholds before backup I/O so parallel suites are unaffected while keeping betaModeEnabled=true
+    updateBetaGovernanceConfig(
+      { betaInviteOnly: false, codeExecMode: 'sandboxed', dailyMaxRequests: 150, dailyCostLimitUsd: 2.5 },
+      adminId
+    );
+
     // Online backup + SHA-256 + temp restore integrity check + tamper detection
     const backup = await createSqliteBackup(adminId);
     createdBackupFiles.push(backup.filePath, backup.manifestPath);
     assert.ok(fs.existsSync(backup.filePath));
     const verified = verifyAndRestoreBackupToTemp(backup.id);
-    assert.equal(verified.ok, true);
+    assert.equal(verified.ok, true, verified.error || 'Backup verification should succeed');
     assert.equal(verified.checksumMatch, true);
     assert.equal(verified.integrityCheck, 'ok');
     assert.ok(verified.restoredRowCounts.users >= 3);
+
+    // Regression: concurrent DB writes firing alongside createSqliteBackup() must NEVER produce TOCTOU row-count mismatches
+    const backupPromise = createSqliteBackup(adminId);
+    const concurrentTaskId = `task-conc-${crypto.randomUUID()}`;
+    const concNow = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO projects (id, user_id, name, description, created_at, updated_at)
+       VALUES (?, ?, 'CONCURRENT_BACKUP_TEST', '', ?, ?)`
+    ).run(concurrentTaskId, tenantAId, concNow, concNow);
+    const concurrentBackup = await backupPromise;
+    createdBackupFiles.push(concurrentBackup.filePath, concurrentBackup.manifestPath);
+    db.prepare(`DELETE FROM projects WHERE id = ?`).run(concurrentTaskId);
+
+    const concurrentVerified = verifyAndRestoreBackupToTemp(concurrentBackup.id);
+    assert.equal(
+      concurrentVerified.ok,
+      true,
+      concurrentVerified.error || 'Concurrent backup snapshot verification must remain consistent'
+    );
+    assert.equal(concurrentVerified.checksumMatch, true);
+    assert.equal(concurrentVerified.integrityCheck, 'ok');
 
     // Tampering backup file must fail SHA-256 verification and record critical security event
     fs.appendFileSync(backup.filePath, 'CORRUPTED');

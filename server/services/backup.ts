@@ -51,9 +51,25 @@ export async function createSqliteBackup(createdBy?: string | null): Promise<Bac
   await db.backup(backupFilePath);
   fs.chmodSync(backupFilePath, 0o600);
 
+  // Measure row counts & integrity directly against the immutable snapshot file (not live db)
+  // so concurrent writes during or after db.backup() cannot create a manifest TOCTOU mismatch.
+  let snapshotConn: Database.Database | null = null;
+  let rowCounts: Record<string, number>;
+  try {
+    snapshotConn = new Database(backupFilePath, { readonly: true });
+    const integrity = snapshotConn.pragma('integrity_check', { simple: true }) as string;
+    if (String(integrity) !== 'ok') {
+      throw new Error(`SQLite backup snapshot failed integrity check: ${String(integrity)}`);
+    }
+    rowCounts = collectCoreTableCounts(snapshotConn);
+  } finally {
+    try {
+      snapshotConn?.close();
+    } catch {}
+  }
+
   const fileBytes = fs.readFileSync(backupFilePath);
   const sha256 = crypto.createHash('sha256').update(fileBytes).digest('hex');
-  const rowCounts = collectCoreTableCounts(db);
   const createdAt = new Date().toISOString();
 
   const manifest = {
