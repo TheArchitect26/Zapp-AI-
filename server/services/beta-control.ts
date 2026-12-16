@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, getSetting, uploadsRootDir } from '../db.ts';
+import { db, getSetting, uploadsRootDir, withSqliteBusyRetry } from '../db.ts';
 import { hashToken } from '../auth.ts';
 import { recordSecurityEvent } from './security-events.ts';
 
@@ -84,7 +84,7 @@ export function updateBetaGovernanceConfig(
       upsert.run('retention_days_sessions', String(Math.max(1, Math.round(patch.retentionDaysSessions))));
     }
   });
-  tx();
+  withSqliteBusyRetry(() => tx.immediate());
 
   if (patch.globalAiKillSwitch !== undefined || patch.globalToolsKillSwitch !== undefined || patch.betaModeEnabled !== undefined) {
     recordSecurityEvent({
@@ -195,7 +195,7 @@ export function checkAndConsumeDailyQuota(params: {
     return { allowed: true };
   });
 
-  const outcome = tx();
+  const outcome = withSqliteBusyRetry(() => tx.immediate());
   if (!outcome.allowed) {
     recordSecurityEvent({
       severity: 'warning',
@@ -348,7 +348,7 @@ export function purgeUserOwnedData(userId: string): { deletedRecords: Record<str
     counts.toolApprovals = db.prepare(`DELETE FROM tool_approvals WHERE user_id = ?`).run(userId).changes;
     counts.toolLogs = db.prepare(`DELETE FROM tool_execution_logs WHERE user_id = ?`).run(userId).changes;
   });
-  tx();
+  withSqliteBusyRetry(() => tx.immediate());
 
   try {
     const cleanUser = userId.replace(/[^a-zA-Z0-9._-]/g, '_');

@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { db } from '../db.ts';
+import { db, withSqliteBusyRetry } from '../db.ts';
 import {
   normalizePlanTier,
   type LedgerTransactionType,
@@ -203,7 +203,7 @@ export function ensureUserWalletAndSubscription(userId: string): {
     return { subscription: sub, wallet };
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }
 
 export function processMonthlyRenewalIfDue(userId: string): {
@@ -373,7 +373,7 @@ export function processMonthlyRenewalIfDue(userId: string): {
     return { subscription: sub, wallet };
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }
 
 export function computeCreditSummary(sub: SubscriptionRow, wallet: WalletRow): UserCreditSummary {
@@ -515,7 +515,7 @@ export function reserveCreditsAtomic(params: {
     };
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }
 
 export function settleReservationAtomic(params: {
@@ -622,7 +622,7 @@ export function settleReservationAtomic(params: {
     };
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }
 
 export function refundReservationAtomic(params: {
@@ -694,7 +694,7 @@ export function refundReservationAtomic(params: {
     return { refundedCredits: resRow.estimated_credits, summary: computeCreditSummary(updatedSub, updatedWallet) };
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }
 
 export function activateVerifiedSubscription(params: {
@@ -783,7 +783,7 @@ export function activateVerifiedSubscription(params: {
     return computeCreditSummary(finalSub, finalWallet);
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }
 
 export function allocateVerifiedTopup(params: {
@@ -832,7 +832,7 @@ export function allocateVerifiedTopup(params: {
     return computeCreditSummary(finalSub, finalWallet);
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }
 
 export function applyAdminCreditAdjustment(params: {
@@ -903,7 +903,7 @@ export function applyAdminCreditAdjustment(params: {
     return computeCreditSummary(finalSub, finalWallet);
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }
 
 export function scheduleSubscriptionCancellation(userId: string, cancelAtPeriodEnd: boolean): UserCreditSummary {
@@ -912,24 +912,28 @@ export function scheduleSubscriptionCancellation(userId: string, cancelAtPeriodE
     return computeCreditSummary(subscription, wallet);
   }
   const nowIso = new Date().toISOString();
-  db.prepare(`UPDATE user_subscriptions SET cancel_at_period_end = ?, updated_at = ? WHERE user_id = ?`).run(
-    cancelAtPeriodEnd ? 1 : 0,
-    nowIso,
-    userId
-  );
-  db.prepare(`
-    INSERT INTO subscription_history (id, user_id, from_plan, to_plan, event_type, status, notes, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    crypto.randomUUID(),
-    userId,
-    subscription.plan_id,
-    cancelAtPeriodEnd ? 'free' : subscription.plan_id,
-    cancelAtPeriodEnd ? 'cancel_scheduled' : 'reactivated',
-    subscription.status,
-    cancelAtPeriodEnd ? 'User scheduled downgrade to Free at end of period' : 'User reactivated renewal',
-    nowIso
-  );
+  withSqliteBusyRetry(() => {
+    db.transaction(() => {
+      db.prepare(`UPDATE user_subscriptions SET cancel_at_period_end = ?, updated_at = ? WHERE user_id = ?`).run(
+        cancelAtPeriodEnd ? 1 : 0,
+        nowIso,
+        userId
+      );
+      db.prepare(`
+        INSERT INTO subscription_history (id, user_id, from_plan, to_plan, event_type, status, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        crypto.randomUUID(),
+        userId,
+        subscription.plan_id,
+        cancelAtPeriodEnd ? 'free' : subscription.plan_id,
+        cancelAtPeriodEnd ? 'cancel_scheduled' : 'reactivated',
+        subscription.status,
+        cancelAtPeriodEnd ? 'User scheduled downgrade to Free at end of period' : 'User reactivated renewal',
+        nowIso
+      );
+    }).immediate();
+  });
 
   return getUserCreditSummary(userId);
 }

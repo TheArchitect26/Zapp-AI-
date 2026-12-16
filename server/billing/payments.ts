@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { db, getSetting } from '../db.ts';
+import { db, getSetting, withSqliteBusyRetry } from '../db.ts';
 import type { PaymentGatewayId, PlanTier } from '../types.ts';
 import { getBillingConfig, getPlanById, getTopupPackageById } from './config.ts';
 import {
@@ -1025,7 +1025,7 @@ export function processPaystackLifecycleWebhook(
                 reason: 'Verified PAYSTACK monthly subscription renewal',
               });
             });
-            settleTx();
+            withSqliteBusyRetry(() => settleTx.immediate());
             return { handled: true, result: { ok: true, status: 'renewed' } };
           }
         }
@@ -1250,5 +1250,5 @@ export function processVerifiedPaymentEvent(
     return { ok: true, status: payment.status };
   });
 
-  return tx();
+  return withSqliteBusyRetry(() => tx.immediate());
 }

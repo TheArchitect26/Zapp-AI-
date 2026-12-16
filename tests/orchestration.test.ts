@@ -876,5 +876,51 @@ describe('Zapp AI Multi-Provider Orchestration & Phase 3 Suite', () => {
         adminId: testUserId,
       })
     );
+
+    // Concurrent multi-process SQLite contention test (ensures immediate() + retry prevents SQLITE_BUSY_SNAPSHOT)
+    const { spawn } = await import('node:child_process');
+    const { dbPath } = await import('../server/db.ts');
+    const lockScript = `
+      const Database = require('better-sqlite3');
+      const conn = new Database(${JSON.stringify(dbPath)}, { timeout: 10000 });
+      conn.exec('BEGIN IMMEDIATE;');
+      console.log('WALLET_LOCKED');
+      setTimeout(() => {
+        conn.exec('COMMIT;');
+        conn.close();
+        process.exit(0);
+      }, 120);
+    `;
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', lockScript], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderrOut = '';
+      let triggered = false;
+      child.stderr.on('data', (d) => {
+        stderrOut += String(d);
+      });
+      child.stdout.on('data', (d) => {
+        if (!triggered && String(d).includes('WALLET_LOCKED')) {
+          triggered = true;
+          try {
+            const underLock = applyAdminCreditAdjustment({
+              userId: secondUserId,
+              transactionType: 'admin_adjustment',
+              bucket: 'topup',
+              amount: 50,
+              reason: 'Concurrent contention resilience check',
+              adminId: testUserId,
+            });
+            assert.equal(underLock.topupRemaining, before.topupRemaining + 550);
+          } catch (err) {
+            reject(err);
+          }
+        }
+      });
+      child.on('exit', (code) => {
+        if (code !== 0) reject(new Error(`Wallet lock script exited ${code}: ${stderrOut}`));
+        else if (!triggered) reject(new Error('Wallet lock script did not emit WALLET_LOCKED'));
+        else resolve();
+      });
+    });
   });
 });

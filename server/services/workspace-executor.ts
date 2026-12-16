@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { db, getSetting } from '../db.ts';
+import { db, getSetting, withSqliteBusyRetry } from '../db.ts';
 import { classifyRequest } from '../ai/classifier.ts';
 import { sanitizeUserFacingError } from '../ai-engine.ts';
 import { calculateActualCredits, estimateRequestCredits, getPlanById } from '../billing/config.ts';
@@ -312,18 +312,20 @@ export function setTaskDependencies(
     }
   }
 
-  db.transaction(() => {
-    db.prepare(`DELETE FROM workspace_task_dependencies WHERE task_id = ? AND workspace_id = ?`).run(
-      taskId,
-      workspaceId
-    );
-    const ins = db.prepare(
-      `INSERT OR IGNORE INTO workspace_task_dependencies (task_id, depends_on_task_id, workspace_id) VALUES (?, ?, ?)`
-    );
-    for (const depId of cleanIds) {
-      ins.run(taskId, depId, workspaceId);
-    }
-  })();
+  withSqliteBusyRetry(() =>
+    db.transaction(() => {
+      db.prepare(`DELETE FROM workspace_task_dependencies WHERE task_id = ? AND workspace_id = ?`).run(
+        taskId,
+        workspaceId
+      );
+      const ins = db.prepare(
+        `INSERT OR IGNORE INTO workspace_task_dependencies (task_id, depends_on_task_id, workspace_id) VALUES (?, ?, ?)`
+      );
+      for (const depId of cleanIds) {
+        ins.run(taskId, depId, workspaceId);
+      }
+    }).immediate()
+  );
 }
 
 export function createWorkspaceTask(

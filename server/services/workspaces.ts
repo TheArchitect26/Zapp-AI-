@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, getSetting, workspaceArtifactsRootDir } from '../db.ts';
+import { db, getSetting, withSqliteBusyRetry, workspaceArtifactsRootDir } from '../db.ts';
 import {
   deleteStoredDocumentFile,
   processAndStoreDocument,
@@ -1950,36 +1950,38 @@ export function recordWorkspaceUsageEntry(params: {
   const now = new Date().toISOString();
   const cleanCost = Math.max(0, Number(params.costUsd || 0));
 
-  db.transaction(() => {
-    db.prepare(`
-      INSERT INTO workspace_usage_ledger (
-        id, workspace_id, user_id, task_id, agent_id, provider_id, model_id, tool_id,
-        prompt_tokens, completion_tokens, cost_usd, is_estimated, duration_ms, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      crypto.randomUUID(),
-      params.workspaceId,
-      params.userId,
-      params.taskId || null,
-      params.agentId || null,
-      params.providerId || null,
-      params.modelId || null,
-      params.toolId || null,
-      Math.max(0, Math.round(params.promptTokens || 0)),
-      Math.max(0, Math.round(params.completionTokens || 0)),
-      Number(cleanCost.toFixed(6)),
-      params.isEstimated ? 1 : 0,
-      Math.max(0, Math.round(params.durationMs || 0)),
-      now
-    );
-
-    if (cleanCost > 0) {
+  withSqliteBusyRetry(() =>
+    db.transaction(() => {
       db.prepare(`
-        UPDATE master_workspaces SET spent_usd = ROUND(spent_usd + ?, 6), updated_at = ?
-        WHERE id = ? AND user_id = ?
-      `).run(cleanCost, now, params.workspaceId, params.userId);
-    }
-  })();
+        INSERT INTO workspace_usage_ledger (
+          id, workspace_id, user_id, task_id, agent_id, provider_id, model_id, tool_id,
+          prompt_tokens, completion_tokens, cost_usd, is_estimated, duration_ms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        crypto.randomUUID(),
+        params.workspaceId,
+        params.userId,
+        params.taskId || null,
+        params.agentId || null,
+        params.providerId || null,
+        params.modelId || null,
+        params.toolId || null,
+        Math.max(0, Math.round(params.promptTokens || 0)),
+        Math.max(0, Math.round(params.completionTokens || 0)),
+        Number(cleanCost.toFixed(6)),
+        params.isEstimated ? 1 : 0,
+        Math.max(0, Math.round(params.durationMs || 0)),
+        now
+      );
+
+      if (cleanCost > 0) {
+        db.prepare(`
+          UPDATE master_workspaces SET spent_usd = ROUND(spent_usd + ?, 6), updated_at = ?
+          WHERE id = ? AND user_id = ?
+        `).run(cleanCost, now, params.workspaceId, params.userId);
+      }
+    }).immediate()
+  );
 }
 
 export function getWorkspaceDailySpentUsd(userId: string, workspaceId: string): number {
@@ -2233,22 +2235,24 @@ export function updateAdminWorkspaceGovernanceSettings(
   const upsert = db.prepare(
     `INSERT INTO system_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`
   );
-  db.transaction(() => {
-    if (patch.enabled !== undefined) upsert.run('feature_workspaces', String(Boolean(patch.enabled)));
-    if (patch.killSwitchActive !== undefined) upsert.run('workspaces_kill_switch', String(Boolean(patch.killSwitchActive)));
-    if (patch.rolloutStage && ['internal', 'testing', 'invite_beta', 'percentage', 'ga'].includes(patch.rolloutStage)) {
-      upsert.run('workspaces_rollout_stage', patch.rolloutStage);
-    }
-    if (patch.rolloutPct !== undefined && Number.isFinite(Number(patch.rolloutPct))) {
-      upsert.run('workspaces_rollout_pct', String(Math.max(0, Math.min(100, Math.round(Number(patch.rolloutPct))))));
-    }
-    if (patch.maxWorkspacesPerUser !== undefined && Number.isFinite(Number(patch.maxWorkspacesPerUser))) {
-      upsert.run('workspaces_max_per_user', String(Math.max(1, Math.min(200, Math.round(Number(patch.maxWorkspacesPerUser))))));
-    }
-    if (patch.maxBudgetUsd !== undefined && Number.isFinite(Number(patch.maxBudgetUsd))) {
-      upsert.run('workspaces_max_budget_usd', String(Math.max(0.25, Math.min(100, Number(patch.maxBudgetUsd)))));
-    }
-  })();
+  withSqliteBusyRetry(() =>
+    db.transaction(() => {
+      if (patch.enabled !== undefined) upsert.run('feature_workspaces', String(Boolean(patch.enabled)));
+      if (patch.killSwitchActive !== undefined) upsert.run('workspaces_kill_switch', String(Boolean(patch.killSwitchActive)));
+      if (patch.rolloutStage && ['internal', 'testing', 'invite_beta', 'percentage', 'ga'].includes(patch.rolloutStage)) {
+        upsert.run('workspaces_rollout_stage', patch.rolloutStage);
+      }
+      if (patch.rolloutPct !== undefined && Number.isFinite(Number(patch.rolloutPct))) {
+        upsert.run('workspaces_rollout_pct', String(Math.max(0, Math.min(100, Math.round(Number(patch.rolloutPct))))));
+      }
+      if (patch.maxWorkspacesPerUser !== undefined && Number.isFinite(Number(patch.maxWorkspacesPerUser))) {
+        upsert.run('workspaces_max_per_user', String(Math.max(1, Math.min(200, Math.round(Number(patch.maxWorkspacesPerUser))))));
+      }
+      if (patch.maxBudgetUsd !== undefined && Number.isFinite(Number(patch.maxBudgetUsd))) {
+        upsert.run('workspaces_max_budget_usd', String(Math.max(0.25, Math.min(100, Number(patch.maxBudgetUsd)))));
+      }
+    }).immediate()
+  );
 
   recordAuditLog({
     actorUserId: adminUserId,

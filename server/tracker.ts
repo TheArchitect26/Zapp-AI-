@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { db } from './db.ts';
+import { db, withSqliteBusyRetry } from './db.ts';
 import type { ProjectTask, SessionHandoffSummary, TaskStatus, TrackerCommandResult } from './types.ts';
 
 export function formatSaDate(isoOrDate?: string | null): string {
@@ -233,7 +233,7 @@ export function reorderTasks(userId: string, orderedIds: string[]): void {
       stmt.run(index, now, id, userId);
     });
   });
-  tx(cleanIds);
+  withSqliteBusyRetry(() => tx.immediate(cleanIds));
 }
 
 export function deleteTask(userId: string, taskId: string): boolean {
