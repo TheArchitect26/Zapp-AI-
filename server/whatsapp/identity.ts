@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { hashToken, sanitizeUser } from '../auth.ts';
-import { db } from '../db.ts';
+import { db, withSqliteBusyRetry } from '../db.ts';
 import { recordAuditLog } from '../services/audit-service.ts';
 import type { LanguageCode, SafeUser, UserRecord } from '../types.ts';
 import { normalizeWaId } from './config.ts';
@@ -75,132 +75,197 @@ export function resolveOrCreateWhatsAppUser(params: {
     throw new Error('Invalid WhatsApp sender ID.');
   }
 
-  const now = new Date().toISOString();
-  let waRow = db
-    .prepare(`SELECT * FROM whatsapp_users WHERE wa_id = ?`)
-    .get(cleanWaId) as WhatsAppUserRecord | undefined;
+  return withSqliteBusyRetry(() => {
+    const now = new Date().toISOString();
+    const cleanProfileName = (params.profileName || '').trim().slice(0, 100);
+    const cleanPhoneDisplay = (params.phoneDisplay || maskWaId(cleanWaId)).slice(0, 32);
 
-  if (!waRow) {
-    const createTx = db.transaction(() => {
-      const existingAgain = db
+    // Fast read-only path when sender already exists and needs no profile/link mutation
+    const existingFast = db
+      .prepare(`SELECT * FROM whatsapp_users WHERE wa_id = ?`)
+      .get(cleanWaId) as WhatsAppUserRecord | undefined;
+
+    if (
+      existingFast &&
+      (!cleanProfileName || cleanProfileName === existingFast.profile_name)
+    ) {
+      if (existingFast.linked_user_id) {
+        const linked = db
+          .prepare(`SELECT * FROM users WHERE id = ? AND status = 'active'`)
+          .get(existingFast.linked_user_id) as UserRecord | undefined;
+        if (linked) {
+          return {
+            waUser: existingFast,
+            effectiveUser: sanitizeUser(linked),
+            isLinked: true,
+          };
+        }
+      } else {
+        const shadowRow = db
+          .prepare(`SELECT * FROM users WHERE id = ?`)
+          .get(existingFast.shadow_user_id) as UserRecord | undefined;
+        if (shadowRow) {
+          return {
+            waUser: existingFast,
+            effectiveUser: sanitizeUser(shadowRow),
+            isLinked: false,
+          };
+        }
+      }
+    }
+
+    // Short synchronous IMMEDIATE transaction acquires RESERVED write lock upfront,
+    // avoiding SQLite DEFERRED snapshot-upgrade SQLITE_BUSY under concurrent webhooks/workers.
+    const resolveTx = db.transaction((): { waUser: WhatsAppUserRecord; effectiveRow: UserRecord; isLinked: boolean } => {
+      let waRow = db
         .prepare(`SELECT * FROM whatsapp_users WHERE wa_id = ?`)
         .get(cleanWaId) as WhatsAppUserRecord | undefined;
-      if (existingAgain) return existingAgain;
 
-      const shadowUserId = crypto.randomUUID();
-      // Virtual locked credential: cannot authenticate via web email/password login
-      const lockedPasswordHash = `!wa_locked_${crypto.randomBytes(32).toString('hex')}`;
-      const shadowEmail = `wa_${cleanWaId}@whatsapp.zapp.local`;
-      const displayName = (params.profileName || `WhatsApp ${maskWaId(cleanWaId)}`).trim().slice(0, 100);
+      if (!waRow) {
+        const shadowUserId = crypto.randomUUID();
+        // Virtual locked credential: cannot authenticate via web email/password login
+        const lockedPasswordHash = `!wa_locked_${crypto.randomBytes(32).toString('hex')}`;
+        const shadowEmail = `wa_${cleanWaId}@whatsapp.zapp.local`;
+        const displayName = (cleanProfileName || `WhatsApp ${maskWaId(cleanWaId)}`).trim().slice(0, 100);
 
-      db.prepare(`
-        INSERT INTO users (
-          id, email, password_hash, full_name, role, plan_tier, preferred_language,
-          theme_preference, memory_enabled, status, created_at, last_login_at
-        ) VALUES (?, ?, ?, ?, 'user', 'free', 'en', 'dark', 1, 'active', ?, ?)
-      `).run(shadowUserId, shadowEmail, lockedPasswordHash, displayName, now, now);
+        db.prepare(`
+          INSERT INTO users (
+            id, email, password_hash, full_name, role, plan_tier, preferred_language,
+            theme_preference, memory_enabled, status, created_at, last_login_at
+          ) VALUES (?, ?, ?, ?, 'user', 'free', 'en', 'dark', 1, 'active', ?, ?)
+        `).run(shadowUserId, shadowEmail, lockedPasswordHash, displayName, now, now);
 
-      db.prepare(`
-        INSERT INTO whatsapp_users (
-          wa_id, phone_number_display, profile_name, shadow_user_id, linked_user_id,
-          active_conversation_id, voice_replies_enabled, preferred_language, is_blocked,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, NULL, NULL, 0, 'en', 0, ?, ?)
-      `).run(
-        cleanWaId,
-        (params.phoneDisplay || maskWaId(cleanWaId)).slice(0, 32),
-        (params.profileName || '').slice(0, 100),
-        shadowUserId,
-        now,
-        now
-      );
+        db.prepare(`
+          INSERT INTO whatsapp_users (
+            wa_id, phone_number_display, profile_name, shadow_user_id, linked_user_id,
+            active_conversation_id, voice_replies_enabled, preferred_language, is_blocked,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, NULL, NULL, 0, 'en', 0, ?, ?)
+        `).run(
+          cleanWaId,
+          cleanPhoneDisplay,
+          cleanProfileName,
+          shadowUserId,
+          now,
+          now
+        );
 
-      return db
-        .prepare(`SELECT * FROM whatsapp_users WHERE wa_id = ?`)
-        .get(cleanWaId) as WhatsAppUserRecord;
+        waRow = db
+          .prepare(`SELECT * FROM whatsapp_users WHERE wa_id = ?`)
+          .get(cleanWaId) as WhatsAppUserRecord;
+      } else if (cleanProfileName && cleanProfileName !== waRow.profile_name) {
+        db.prepare(`UPDATE whatsapp_users SET profile_name = ?, updated_at = ? WHERE wa_id = ?`).run(
+          cleanProfileName,
+          now,
+          cleanWaId
+        );
+        waRow = db
+          .prepare(`SELECT * FROM whatsapp_users WHERE wa_id = ?`)
+          .get(cleanWaId) as WhatsAppUserRecord;
+      }
+
+      let effectiveRow: UserRecord | undefined;
+      let isLinked = false;
+
+      if (waRow.linked_user_id) {
+        const linked = db
+          .prepare(`SELECT * FROM users WHERE id = ? AND status = 'active'`)
+          .get(waRow.linked_user_id) as UserRecord | undefined;
+        if (linked) {
+          effectiveRow = linked;
+          isLinked = true;
+        } else {
+          // Clear stale or suspended link safely
+          db.prepare(`UPDATE whatsapp_users SET linked_user_id = NULL, active_conversation_id = NULL, updated_at = ? WHERE wa_id = ?`).run(
+            now,
+            cleanWaId
+          );
+          waRow = db
+            .prepare(`SELECT * FROM whatsapp_users WHERE wa_id = ?`)
+            .get(cleanWaId) as WhatsAppUserRecord;
+        }
+      }
+
+      if (!effectiveRow) {
+        effectiveRow = db
+          .prepare(`SELECT * FROM users WHERE id = ?`)
+          .get(waRow.shadow_user_id) as UserRecord | undefined;
+      }
+
+      if (!effectiveRow) {
+        throw new Error(`Shadow user record missing for WhatsApp sender ${maskWaId(cleanWaId)}.`);
+      }
+
+      return { waUser: waRow, effectiveRow, isLinked };
     });
-    waRow = createTx();
-  } else if (params.profileName && params.profileName !== waRow.profile_name) {
-    db.prepare(`UPDATE whatsapp_users SET profile_name = ?, updated_at = ? WHERE wa_id = ?`).run(
-      params.profileName.slice(0, 100),
-      now,
-      cleanWaId
-    );
-    waRow = db
-      .prepare(`SELECT * FROM whatsapp_users WHERE wa_id = ?`)
-      .get(cleanWaId) as WhatsAppUserRecord;
-  }
 
-  let effectiveRow: UserRecord | undefined;
-  let isLinked = false;
-
-  if (waRow.linked_user_id) {
-    const linked = db
-      .prepare(`SELECT * FROM users WHERE id = ? AND status = 'active'`)
-      .get(waRow.linked_user_id) as UserRecord | undefined;
-    if (linked) {
-      effectiveRow = linked;
-      isLinked = true;
-    } else {
-      // Clear stale or suspended link safely
-      db.prepare(`UPDATE whatsapp_users SET linked_user_id = NULL, active_conversation_id = NULL, updated_at = ? WHERE wa_id = ?`).run(
-        now,
-        cleanWaId
-      );
-    }
-  }
-
-  if (!effectiveRow) {
-    effectiveRow = db
-      .prepare(`SELECT * FROM users WHERE id = ?`)
-      .get(waRow.shadow_user_id) as UserRecord;
-  }
-
-  return {
-    waUser: waRow,
-    effectiveUser: sanitizeUser(effectiveRow),
-    isLinked,
-  };
+    const resolved = resolveTx.immediate();
+    return {
+      waUser: resolved.waUser,
+      effectiveUser: sanitizeUser(resolved.effectiveRow),
+      isLinked: resolved.isLinked,
+    };
+  });
 }
 
 export function touchWhatsAppInboundTimestamp(waId: string, nowIso = new Date().toISOString()): void {
-  db.prepare(`UPDATE whatsapp_users SET last_inbound_at = ?, updated_at = ? WHERE wa_id = ?`).run(
-    nowIso,
-    nowIso,
-    waId
-  );
+  withSqliteBusyRetry(() => {
+    db.prepare(`UPDATE whatsapp_users SET last_inbound_at = ?, updated_at = ? WHERE wa_id = ?`).run(
+      nowIso,
+      nowIso,
+      waId
+    );
+  });
 }
 
 export function touchWhatsAppOutboundTimestamp(waId: string, nowIso = new Date().toISOString()): void {
-  db.prepare(`UPDATE whatsapp_users SET last_outbound_at = ?, updated_at = ? WHERE wa_id = ?`).run(
-    nowIso,
-    nowIso,
-    waId
-  );
+  withSqliteBusyRetry(() => {
+    db.prepare(`UPDATE whatsapp_users SET last_outbound_at = ?, updated_at = ? WHERE wa_id = ?`).run(
+      nowIso,
+      nowIso,
+      waId
+    );
+  });
 }
 
 export function setWhatsAppActiveConversation(waId: string, conversationId: string | null): void {
-  db.prepare(`UPDATE whatsapp_users SET active_conversation_id = ?, updated_at = ? WHERE wa_id = ?`).run(
-    conversationId,
-    new Date().toISOString(),
-    waId
-  );
+  withSqliteBusyRetry(() => {
+    db.prepare(`UPDATE whatsapp_users SET active_conversation_id = ?, updated_at = ? WHERE wa_id = ?`).run(
+      conversationId,
+      new Date().toISOString(),
+      waId
+    );
+  });
 }
 
 export function setWhatsAppVoicePreference(waId: string, enabled: boolean): void {
-  db.prepare(`UPDATE whatsapp_users SET voice_replies_enabled = ?, updated_at = ? WHERE wa_id = ?`).run(
-    enabled ? 1 : 0,
-    new Date().toISOString(),
-    waId
-  );
+  withSqliteBusyRetry(() => {
+    db.prepare(`UPDATE whatsapp_users SET voice_replies_enabled = ?, updated_at = ? WHERE wa_id = ?`).run(
+      enabled ? 1 : 0,
+      new Date().toISOString(),
+      waId
+    );
+  });
+}
+
+export function setWhatsAppLanguagePreference(waId: string, language: LanguageCode): void {
+  withSqliteBusyRetry(() => {
+    db.prepare(`UPDATE whatsapp_users SET preferred_language = ?, updated_at = ? WHERE wa_id = ?`).run(
+      language,
+      new Date().toISOString(),
+      waId
+    );
+  });
 }
 
 export function setWhatsAppBlocked(waId: string, blocked: boolean): void {
-  db.prepare(`UPDATE whatsapp_users SET is_blocked = ?, updated_at = ? WHERE wa_id = ?`).run(
-    blocked ? 1 : 0,
-    new Date().toISOString(),
-    waId
-  );
+  withSqliteBusyRetry(() => {
+    db.prepare(`UPDATE whatsapp_users SET is_blocked = ?, updated_at = ? WHERE wa_id = ?`).run(
+      blocked ? 1 : 0,
+      new Date().toISOString(),
+      waId
+    );
+  });
 }
 
 /**
@@ -235,7 +300,7 @@ export function createWhatsAppLinkCode(params: {
     `).run(crypto.randomUUID(), codeHash, params.userId, targetWa, expiresAt, createdAt);
   });
 
-  tx();
+  withSqliteBusyRetry(() => tx.immediate());
 
   return {
     code,
@@ -269,17 +334,21 @@ export function redeemWhatsAppLinkCode(params: {
   const nowIso = new Date().toISOString();
   const codeHash = hashToken(`wa-link:${normalized}`);
 
-  const codeRow = db
-    .prepare(`SELECT * FROM whatsapp_link_codes WHERE code_hash = ?`)
-    .get(codeHash) as WhatsAppLinkCodeRow | undefined;
+  const codeRow = withSqliteBusyRetry(() =>
+    db
+      .prepare(`SELECT * FROM whatsapp_link_codes WHERE code_hash = ?`)
+      .get(codeHash) as WhatsAppLinkCodeRow | undefined
+  );
 
   if (!codeRow) {
     // Increment attempt counter on any recent active code targeting this wa_id if applicable
-    db.prepare(`
-      UPDATE whatsapp_link_codes
-      SET attempts = attempts + 1
-      WHERE wa_id = ? AND consumed_at IS NULL AND expires_at > ?
-    `).run(cleanWaId, nowIso);
+    withSqliteBusyRetry(() => {
+      db.prepare(`
+        UPDATE whatsapp_link_codes
+        SET attempts = attempts + 1
+        WHERE wa_id = ? AND consumed_at IS NULL AND expires_at > ?
+      `).run(cleanWaId, nowIso);
+    });
     throw new WhatsAppLinkError('That verification code was not recognised. Request a new code in Zapp AI web settings.', 404, 'CODE_NOT_FOUND');
   }
 
@@ -293,13 +362,17 @@ export function redeemWhatsAppLinkCode(params: {
     throw new WhatsAppLinkError('This verification code has expired. Please generate a fresh code inside Zapp AI.', 410, 'CODE_EXPIRED');
   }
   if (codeRow.wa_id && codeRow.wa_id !== cleanWaId) {
-    db.prepare(`UPDATE whatsapp_link_codes SET attempts = attempts + 1 WHERE id = ?`).run(codeRow.id);
+    withSqliteBusyRetry(() => {
+      db.prepare(`UPDATE whatsapp_link_codes SET attempts = attempts + 1 WHERE id = ?`).run(codeRow.id);
+    });
     throw new WhatsAppLinkError('This verification code belongs to a different phone number.', 403, 'PHONE_MISMATCH');
   }
 
-  const targetUser = db
-    .prepare(`SELECT * FROM users WHERE id = ? AND status = 'active'`)
-    .get(codeRow.user_id) as UserRecord | undefined;
+  const targetUser = withSqliteBusyRetry(() =>
+    db
+      .prepare(`SELECT * FROM users WHERE id = ? AND status = 'active'`)
+      .get(codeRow.user_id) as UserRecord | undefined
+  );
 
   if (!targetUser) {
     throw new WhatsAppLinkError('Target Zapp AI account is inactive or unavailable.', 403, 'ACCOUNT_UNAVAILABLE');
@@ -328,7 +401,7 @@ export function redeemWhatsAppLinkCode(params: {
     `).run(targetUser.id, nowIso, cleanWaId);
   });
 
-  linkTx();
+  withSqliteBusyRetry(() => linkTx.immediate());
 
   recordAuditLog({
     actorUserId: targetUser.id,
@@ -345,17 +418,25 @@ export function redeemWhatsAppLinkCode(params: {
 
 export function unlinkWhatsAppForUser(userId: string): boolean {
   const nowIso = new Date().toISOString();
-  const rows = db
-    .prepare(`SELECT wa_id FROM whatsapp_users WHERE linked_user_id = ?`)
-    .all(userId) as Array<{ wa_id: string }>;
+  const rows = withSqliteBusyRetry(() =>
+    db.transaction(() => {
+      const linkedRows = db
+        .prepare(`SELECT wa_id FROM whatsapp_users WHERE linked_user_id = ?`)
+        .all(userId) as Array<{ wa_id: string }>;
+
+      if (linkedRows.length === 0) return linkedRows;
+
+      db.prepare(`
+        UPDATE whatsapp_users
+        SET linked_user_id = NULL, active_conversation_id = NULL, updated_at = ?
+        WHERE linked_user_id = ?
+      `).run(nowIso, userId);
+
+      return linkedRows;
+    }).immediate()
+  );
 
   if (rows.length === 0) return false;
-
-  db.prepare(`
-    UPDATE whatsapp_users
-    SET linked_user_id = NULL, active_conversation_id = NULL, updated_at = ?
-    WHERE linked_user_id = ?
-  `).run(nowIso, userId);
 
   for (const r of rows) {
     recordAuditLog({
@@ -373,20 +454,28 @@ export function unlinkWhatsAppByWaId(waId: string): boolean {
   const cleanWaId = normalizeWaId(waId);
   if (!cleanWaId) return false;
 
-  const existing = db
-    .prepare(`SELECT linked_user_id FROM whatsapp_users WHERE wa_id = ?`)
-    .get(cleanWaId) as { linked_user_id: string | null } | undefined;
+  const prevLinkedUserId = withSqliteBusyRetry(() =>
+    db.transaction(() => {
+      const existing = db
+        .prepare(`SELECT linked_user_id FROM whatsapp_users WHERE wa_id = ?`)
+        .get(cleanWaId) as { linked_user_id: string | null } | undefined;
 
-  if (!existing || !existing.linked_user_id) return false;
+      if (!existing || !existing.linked_user_id) return null;
 
-  db.prepare(`
-    UPDATE whatsapp_users
-    SET linked_user_id = NULL, active_conversation_id = NULL, updated_at = ?
-    WHERE wa_id = ?
-  `).run(new Date().toISOString(), cleanWaId);
+      db.prepare(`
+        UPDATE whatsapp_users
+        SET linked_user_id = NULL, active_conversation_id = NULL, updated_at = ?
+        WHERE wa_id = ?
+      `).run(new Date().toISOString(), cleanWaId);
+
+      return existing.linked_user_id;
+    }).immediate()
+  );
+
+  if (!prevLinkedUserId) return false;
 
   recordAuditLog({
-    actorUserId: existing.linked_user_id,
+    actorUserId: prevLinkedUserId,
     action: 'whatsapp.account.unlink',
     resourceType: 'whatsapp_user',
     resourceId: maskWaId(cleanWaId),
@@ -402,9 +491,11 @@ export function getWhatsAppStatusForUser(userId: string): {
   preferredLanguage: string | null;
   lastInboundAt: string | null;
 } {
-  const row = db
-    .prepare(`SELECT * FROM whatsapp_users WHERE linked_user_id = ?`)
-    .get(userId) as WhatsAppUserRecord | undefined;
+  const row = withSqliteBusyRetry(() =>
+    db
+      .prepare(`SELECT * FROM whatsapp_users WHERE linked_user_id = ?`)
+      .get(userId) as WhatsAppUserRecord | undefined
+  );
 
   if (!row) {
     return {

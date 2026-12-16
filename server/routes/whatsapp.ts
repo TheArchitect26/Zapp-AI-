@@ -9,6 +9,7 @@ import {
   createWhatsAppLinkCode,
   getWhatsAppStatusForUser,
   setWhatsAppBlocked,
+  setWhatsAppLanguagePreference,
   setWhatsAppVoicePreference,
   unlinkWhatsAppForUser,
   WhatsAppLinkError,
@@ -198,10 +199,9 @@ export function createWhatsAppUserRouter(
       body.preferredLanguage &&
       ['en', 'zu', 'xh', 'af', 'st', 'tn'].includes(body.preferredLanguage)
     ) {
-      db.prepare(`UPDATE whatsapp_users SET preferred_language = ?, updated_at = ? WHERE wa_id = ?`).run(
-        body.preferredLanguage,
-        new Date().toISOString(),
-        row.wa_id
+      setWhatsAppLanguagePreference(
+        row.wa_id,
+        body.preferredLanguage as 'en' | 'zu' | 'xh' | 'af' | 'st' | 'tn'
       );
     }
 

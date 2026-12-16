@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { db } from '../db.ts';
+import { db, withSqliteBusyRetry } from '../db.ts';
 import { processAndStoreDocument } from '../documents.ts';
 import { ChatRequestError, executeGenerateChatTurn } from '../services/chat-service.ts';
 import {
@@ -245,42 +245,46 @@ export function parseWhatsAppWebhookPayload(payload: unknown): {
 
 export function applyWhatsAppStatusEvent(evt: ParsedWhatsAppStatusEvent): void {
   const now = new Date().toISOString();
-  db.prepare(`
-    UPDATE whatsapp_messages
-    SET delivery_status = ?,
-        error_code = COALESCE(?, error_code),
-        error_message = CASE WHEN ? != '' THEN ? ELSE error_message END,
-        updated_at = ?
-    WHERE wa_message_id = ?
-  `).run(
-    evt.status,
-    evt.errorCode || null,
-    evt.errorMessage || '',
-    evt.errorMessage || '',
-    now,
-    evt.messageId
-  );
+  withSqliteBusyRetry(() => {
+    db.prepare(`
+      UPDATE whatsapp_messages
+      SET delivery_status = ?,
+          error_code = COALESCE(?, error_code),
+          error_message = CASE WHEN ? != '' THEN ? ELSE error_message END,
+          updated_at = ?
+      WHERE wa_message_id = ?
+    `).run(
+      evt.status,
+      evt.errorCode || null,
+      evt.errorMessage || '',
+      evt.errorMessage || '',
+      now,
+      evt.messageId
+    );
+  });
 }
 
 function tryRegisterInboundMessageOnce(msg: ParsedWhatsAppInboundMessage): boolean {
   const now = new Date().toISOString();
-  const res = db
-    .prepare(`
-      INSERT OR IGNORE INTO whatsapp_messages (
-        id, wa_message_id, wa_id, direction, message_type, media_id, body_preview,
-        delivery_status, created_at, updated_at
-      ) VALUES (?, ?, ?, 'inbound', ?, ?, ?, 'received', ?, ?)
-    `)
-    .run(
-      crypto.randomUUID(),
-      msg.messageId,
-      msg.fromWaId,
-      msg.type,
-      msg.mediaId || null,
-      (msg.textBody || msg.caption || '').slice(0, 200),
-      now,
-      now
-    );
+  const res = withSqliteBusyRetry(() =>
+    db
+      .prepare(`
+        INSERT OR IGNORE INTO whatsapp_messages (
+          id, wa_message_id, wa_id, direction, message_type, media_id, body_preview,
+          delivery_status, created_at, updated_at
+        ) VALUES (?, ?, ?, 'inbound', ?, ?, ?, 'received', ?, ?)
+      `)
+      .run(
+        crypto.randomUUID(),
+        msg.messageId,
+        msg.fromWaId,
+        msg.type,
+        msg.mediaId || null,
+        (msg.textBody || msg.caption || '').slice(0, 200),
+        now,
+        now
+      )
+  );
 
   return res.changes === 1;
 }
@@ -297,25 +301,27 @@ function recordOutboundMessageLog(params: {
   voiceUsed?: boolean;
 }): void {
   const now = new Date().toISOString();
-  db.prepare(`
-    INSERT OR IGNORE INTO whatsapp_messages (
-      id, wa_message_id, wa_id, direction, message_type, conversation_id, body_preview,
-      delivery_status, error_code, error_message, voice_used, created_at, updated_at
-    ) VALUES (?, ?, ?, 'outbound', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    crypto.randomUUID(),
-    params.waMessageId || `out_${crypto.randomUUID()}`,
-    params.waId,
-    params.messageType,
-    params.conversationId,
-    params.bodyPreview.slice(0, 240),
-    params.deliveryStatus,
-    params.errorCode || null,
-    params.errorMessage ? redactWhatsAppSecrets(params.errorMessage) : null,
-    params.voiceUsed ? 1 : 0,
-    now,
-    now
-  );
+  withSqliteBusyRetry(() => {
+    db.prepare(`
+      INSERT OR IGNORE INTO whatsapp_messages (
+        id, wa_message_id, wa_id, direction, message_type, conversation_id, body_preview,
+        delivery_status, error_code, error_message, voice_used, created_at, updated_at
+      ) VALUES (?, ?, ?, 'outbound', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      crypto.randomUUID(),
+      params.waMessageId || `out_${crypto.randomUUID()}`,
+      params.waId,
+      params.messageType,
+      params.conversationId,
+      params.bodyPreview.slice(0, 240),
+      params.deliveryStatus,
+      params.errorCode || null,
+      params.errorMessage ? redactWhatsAppSecrets(params.errorMessage) : null,
+      params.voiceUsed ? 1 : 0,
+      now,
+      now
+    );
+  });
 }
 
 async function sendTextAndLog(params: {
@@ -422,10 +428,12 @@ export async function processIncomingWhatsAppMessage(
   });
 
   if (waUser.is_blocked) {
-    db.prepare(`UPDATE whatsapp_messages SET delivery_status = 'failed', error_code = 'USER_BLOCKED', updated_at = ? WHERE wa_message_id = ?`).run(
-      new Date().toISOString(),
-      msg.messageId
-    );
+    withSqliteBusyRetry(() => {
+      db.prepare(`UPDATE whatsapp_messages SET delivery_status = 'failed', error_code = 'USER_BLOCKED', updated_at = ? WHERE wa_message_id = ?`).run(
+        new Date().toISOString(),
+        msg.messageId
+      );
+    });
     return { status: 'blocked' };
   }
 
@@ -438,10 +446,12 @@ export async function processIncomingWhatsAppMessage(
   const trimmedText = (msg.textBody || '').trim();
 
   const markInboundProcessed = () => {
-    db.prepare(`UPDATE whatsapp_messages SET delivery_status = 'processed', updated_at = ? WHERE wa_message_id = ?`).run(
-      new Date().toISOString(),
-      msg.messageId
-    );
+    withSqliteBusyRetry(() => {
+      db.prepare(`UPDATE whatsapp_messages SET delivery_status = 'processed', updated_at = ? WHERE wa_message_id = ?`).run(
+        new Date().toISOString(),
+        msg.messageId
+      );
+    });
   };
 
   // 1. Handle deterministic zero-cost WhatsApp control commands before calling any LLM
@@ -573,18 +583,22 @@ export async function processIncomingWhatsAppMessage(
         preferredLanguage: waUser.preferred_language,
       });
       userPrompt = transcriptResult.transcript;
-      db.prepare(`UPDATE whatsapp_messages SET transcript = ?, updated_at = ? WHERE wa_message_id = ?`).run(
-        userPrompt.slice(0, 2000),
-        new Date().toISOString(),
-        msg.messageId
-      );
+      withSqliteBusyRetry(() => {
+        db.prepare(`UPDATE whatsapp_messages SET transcript = ?, updated_at = ? WHERE wa_message_id = ?`).run(
+          userPrompt.slice(0, 2000),
+          new Date().toISOString(),
+          msg.messageId
+        );
+      });
     } catch (err) {
       const errMsg = redactWhatsAppSecrets(err);
-      db.prepare(`UPDATE whatsapp_messages SET delivery_status = 'failed', error_message = ?, updated_at = ? WHERE wa_message_id = ?`).run(
-        errMsg,
-        new Date().toISOString(),
-        msg.messageId
-      );
+      withSqliteBusyRetry(() => {
+        db.prepare(`UPDATE whatsapp_messages SET delivery_status = 'failed', error_message = ?, updated_at = ? WHERE wa_message_id = ?`).run(
+          errMsg,
+          new Date().toISOString(),
+          msg.messageId
+        );
+      });
       const fallbackText =
         'I could not transcribe that voice note right now. Could you please send your question as a text message?';
       await sendTextAndLog({
@@ -662,7 +676,9 @@ export async function processIncomingWhatsAppMessage(
 
     const persistedConvId =
       aiResult.conversationId &&
-      db.prepare(`SELECT 1 FROM conversations WHERE id = ? AND user_id = ?`).get(aiResult.conversationId, effectiveUser.id)
+      withSqliteBusyRetry(() =>
+        db.prepare(`SELECT 1 FROM conversations WHERE id = ? AND user_id = ?`).get(aiResult.conversationId, effectiveUser.id)
+      )
         ? aiResult.conversationId
         : null;
 
@@ -732,11 +748,13 @@ export async function processIncomingWhatsAppMessage(
       });
     }
 
-    db.prepare(`UPDATE whatsapp_messages SET conversation_id = ?, delivery_status = 'processed', updated_at = ? WHERE wa_message_id = ?`).run(
-      persistedConvId,
-      new Date().toISOString(),
-      msg.messageId
-    );
+    withSqliteBusyRetry(() => {
+      db.prepare(`UPDATE whatsapp_messages SET conversation_id = ?, delivery_status = 'processed', updated_at = ? WHERE wa_message_id = ?`).run(
+        persistedConvId,
+        new Date().toISOString(),
+        msg.messageId
+      );
+    });
 
     return {
       status: 'processed',
@@ -752,11 +770,13 @@ export async function processIncomingWhatsAppMessage(
         : 'Zapp AI is temporarily busy right now. Please try again in a moment.';
     const errText = redactWhatsAppSecrets(err);
 
-    db.prepare(`UPDATE whatsapp_messages SET delivery_status = 'failed', error_message = ?, updated_at = ? WHERE wa_message_id = ?`).run(
-      errText,
-      new Date().toISOString(),
-      msg.messageId
-    );
+    withSqliteBusyRetry(() => {
+      db.prepare(`UPDATE whatsapp_messages SET delivery_status = 'failed', error_message = ?, updated_at = ? WHERE wa_message_id = ?`).run(
+        errText,
+        new Date().toISOString(),
+        msg.messageId
+      );
+    });
 
     await sendTextAndLog({
       client,

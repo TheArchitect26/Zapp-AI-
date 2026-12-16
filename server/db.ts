@@ -21,9 +21,71 @@ export const dbPath = path.resolve(DATA_DIR, 'zapp.db');
 export const uploadsRootDir = UPLOADS_DIR;
 export const workspaceArtifactsRootDir = WORKSPACE_ARTIFACTS_DIR;
 
-export const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+export function isSqliteBusyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === 'SQLITE_BUSY' ||
+    code === 'SQLITE_BUSY_SNAPSHOT' ||
+    code === 'SQLITE_BUSY_RECOVERY' ||
+    code === 'SQLITE_LOCKED' ||
+    /database is locked|database is busy|SQLITE_BUSY/i.test(msg)
+  );
+}
+
+function sleepSync(ms: number): void {
+  const clamped = Math.max(1, Math.min(2000, Math.round(ms)));
+  try {
+    const buf = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(buf, 0, 0, clamped);
+  } catch {
+    const deadline = Date.now() + clamped;
+    while (Date.now() < deadline) {
+      // bounded synchronous wait fallback
+    }
+  }
+}
+
+export function withSqliteBusyRetry<T>(
+  fn: () => T,
+  options?: {
+    maxRetries?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    sleepFn?: (ms: number) => void;
+  }
+): T {
+  const maxRetries = Math.max(0, Math.min(20, options?.maxRetries ?? 8));
+  const baseDelayMs = Math.max(1, options?.baseDelayMs ?? 15);
+  const maxDelayMs = Math.max(baseDelayMs, options?.maxDelayMs ?? 350);
+  const sleep = options?.sleepFn ?? sleepSync;
+
+  let attempt = 0;
+  while (true) {
+    try {
+      return fn();
+    } catch (err) {
+      if (!isSqliteBusyError(err) || attempt >= maxRetries) {
+        throw err;
+      }
+      const exp = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));
+      const jitter = Math.floor(Math.random() * Math.max(2, Math.floor(exp * 0.5)));
+      sleep(Math.min(maxDelayMs, exp + jitter));
+      attempt += 1;
+    }
+  }
+}
+
+export const db = new Database(dbPath, { timeout: 15000 });
+withSqliteBusyRetry(() => {
+  db.pragma('busy_timeout = 15000');
+  if (String(db.pragma('journal_mode', { simple: true })).toLowerCase() !== 'wal') {
+    db.pragma('journal_mode = WAL');
+  }
+  db.pragma('synchronous = NORMAL');
+  db.pragma('foreign_keys = ON');
+});
 
 export function enforceStrictDataPermissions(): void {
   const dirs = [DATA_DIR, UPLOADS_DIR, WORKSPACE_ARTIFACTS_DIR, path.resolve(DATA_DIR, 'backups')];
@@ -65,6 +127,12 @@ function safeAddColumn(table: string, column: string, columnDef: string): void {
 
 export function initDatabase(): void {
   enforceStrictDataPermissions();
+  withSqliteBusyRetry(() => {
+    initDatabaseInner();
+  });
+}
+
+function initDatabaseInner(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -124,7 +192,7 @@ export function initDatabase(): void {
         ALTER TABLE users_migrated RENAME TO users;
       `);
     });
-    migrateUsers();
+    migrateUsers.immediate();
     db.pragma('foreign_keys = ON');
   }
 
@@ -523,7 +591,7 @@ export function initDatabase(): void {
       wa_id TEXT PRIMARY KEY,
       phone_number_display TEXT NOT NULL DEFAULT '',
       profile_name TEXT NOT NULL DEFAULT '',
-      shadow_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      shadow_user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
       linked_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
       active_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
       voice_replies_enabled INTEGER NOT NULL DEFAULT 0,
@@ -831,6 +899,7 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON admin_audit_logs(actor_user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_integration_deliveries_created ON integration_delivery_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_whatsapp_users_linked ON whatsapp_users(linked_user_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_users_shadow_user ON whatsapp_users(shadow_user_id);
     CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_wa ON whatsapp_messages(wa_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_whatsapp_link_codes_user ON whatsapp_link_codes(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_definitions_user ON agent_definitions(user_id, is_enabled);
@@ -901,9 +970,35 @@ export function initDatabase(): void {
         CREATE INDEX IF NOT EXISTS idx_agent_workspaces_user ON agent_workspaces(user_id, is_system);
       `);
     });
-    migrateWorkspaces();
+    migrateWorkspaces.immediate();
     db.pragma('foreign_keys = ON');
   }
+
+  // Ensure strict 1:1 unique binding for active linked_user_id on existing databases before enforcing unique partial index
+  const dupLinkedUsers = db
+    .prepare(`SELECT linked_user_id FROM whatsapp_users WHERE linked_user_id IS NOT NULL GROUP BY linked_user_id HAVING COUNT(*) > 1`)
+    .all() as Array<{ linked_user_id: string }>;
+  if (dupLinkedUsers.length > 0) {
+    const dedupTx = db.transaction(() => {
+      for (const d of dupLinkedUsers) {
+        const keep = db
+          .prepare(`SELECT wa_id FROM whatsapp_users WHERE linked_user_id = ? ORDER BY updated_at DESC LIMIT 1`)
+          .get(d.linked_user_id) as { wa_id: string } | undefined;
+        if (keep) {
+          db.prepare(`UPDATE whatsapp_users SET linked_user_id = NULL, active_conversation_id = NULL WHERE linked_user_id = ? AND wa_id != ?`).run(
+            d.linked_user_id,
+            keep.wa_id
+          );
+        }
+      }
+    });
+    dedupTx.immediate();
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_users_linked_unique
+    ON whatsapp_users(linked_user_id)
+    WHERE linked_user_id IS NOT NULL;
+  `);
 
   // Safe idempotent column additions on user_memories for cross-conversation reinforcement
   safeAddColumn('user_memories', 'mention_count', 'INTEGER NOT NULL DEFAULT 1');

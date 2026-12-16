@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { db } from '../db.ts';
+import { db, withSqliteBusyRetry } from '../db.ts';
 
 export interface AuditLogEntry {
   id: string;
@@ -57,24 +57,26 @@ export function recordAuditLog(params: {
     created_at: new Date().toISOString(),
   };
 
-  db.prepare(`
-    INSERT INTO admin_audit_logs (
-      id, actor_user_id, actor_email, actor_role, action, resource_type, resource_id,
-      ip_address, status, details_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    entry.id,
-    entry.actor_user_id,
-    entry.actor_email,
-    entry.actor_role,
-    entry.action,
-    entry.resource_type,
-    entry.resource_id,
-    entry.ip_address,
-    entry.status,
-    entry.details_json,
-    entry.created_at
-  );
+  withSqliteBusyRetry(() => {
+    db.prepare(`
+      INSERT INTO admin_audit_logs (
+        id, actor_user_id, actor_email, actor_role, action, resource_type, resource_id,
+        ip_address, status, details_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      entry.id,
+      entry.actor_user_id,
+      entry.actor_email,
+      entry.actor_role,
+      entry.action,
+      entry.resource_type,
+      entry.resource_id,
+      entry.ip_address,
+      entry.status,
+      entry.details_json,
+      entry.created_at
+    );
+  });
 
   return entry;
 }

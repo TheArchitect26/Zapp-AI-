@@ -1,10 +1,12 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import crypto from 'crypto';
 import http from 'http';
+import Database from 'better-sqlite3';
 import express from 'express';
 import { createSession, verifyCsrfHeader } from '../server/auth.ts';
-import { db, initDatabase } from '../server/db.ts';
+import { db, dbPath, initDatabase, withSqliteBusyRetry } from '../server/db.ts';
 import { createWhatsAppUserRouter, createWhatsAppWebhookRouter } from '../server/routes/whatsapp.ts';
 import {
   ensureWhatsAppCompatibleAudio,
@@ -646,5 +648,369 @@ describe('Zapp AI WhatsApp Business Cloud API Integration Suite', () => {
     // Ensure SafeUser type check imports cleanly
     const checkUser: Partial<SafeUser> = { id: webUserA };
     assert.ok(checkUser.id);
+  });
+
+  it('handles 25 concurrent inbound messages from same sender, simultaneous distinct senders, unique constraints, rollback, and SQLITE_BUSY recovery', async () => {
+    const prevEnabled = process.env.WHATSAPP_ENABLED;
+    process.env.WHATSAPP_ENABLED = 'true';
+
+    const burstSameWaId = '27825550001';
+    const multiSenderIds = Array.from({ length: 8 }, (_, idx) => `2782555100${idx}`);
+    const lockTestWaId = '27825552001';
+    const rollbackWaId = '27825553001';
+    const allConcurrencyWaIds = [burstSameWaId, ...multiSenderIds, lockTestWaId, rollbackWaId];
+
+    const fastClient = {
+      markMessageAsRead: async () => {},
+      sendTextMessage: async () => ({ messageIds: [`wamid.conc.out.${crypto.randomUUID()}`] }),
+      uploadMedia: async () => ({ id: 'media-conc' }),
+      sendTemplateMessage: async () => ({ messageIds: [] }),
+      sendAudioMessage: async () => ({ messageIds: [] }),
+      downloadMedia: async () => ({ buffer: Buffer.from(''), mimeType: 'application/octet-stream', fileSizeBytes: 0 }),
+    };
+
+    try {
+      // 1) Confirm WAL, synchronous, and busy_timeout pragmas
+      assert.equal(String(db.pragma('journal_mode', { simple: true })).toLowerCase(), 'wal');
+      assert.ok(Number(db.pragma('busy_timeout', { simple: true })) >= 10000);
+
+      // 2) 25 concurrent messages from the SAME WhatsApp sender (mixed commands + AI turns)
+      const sameSenderMsgIds: string[] = [];
+      const burstResults = await Promise.all(
+        Array.from({ length: 25 }, (_, i) => {
+          const msgId = `wamid.burst25.${i}.${crypto.randomUUID()}`;
+          sameSenderMsgIds.push(msgId);
+          return processIncomingWhatsAppMessage(
+            {
+              messageId: msgId,
+              fromWaId: burstSameWaId,
+              profileName: 'Concurrent Sender',
+              phoneDisplay: '27825550001',
+              timestamp: new Date().toISOString(),
+              type: i % 5 === 0 ? 'unsupported' : 'text',
+              textBody: i % 5 === 0 ? undefined : i % 3 === 0 ? '/help' : `Concurrent message #${i}`,
+            },
+            {
+              waClient: fastClient,
+              executeChatTurnFn: async (input) => ({
+                conversationId: `conv-burst-${input.user.id}`,
+                messageId: `ai-${crypto.randomUUID()}`,
+                content: `Reply for ${input.user.id}`,
+                citations: [],
+                knowledgeMode: 'baseline_knowledge',
+                searchExecuted: false,
+                complianceTriggers: [],
+                latencyMs: 5,
+                creditsCharged: 0,
+                credits: {} as never,
+              }),
+            }
+          );
+        })
+      );
+
+      assert.equal(burstResults.length, 25);
+      for (const r of burstResults) {
+        assert.equal(r.status, 'processed');
+      }
+
+      const waUserCount = db
+        .prepare(`SELECT COUNT(*) as c FROM whatsapp_users WHERE wa_id = ?`)
+        .get(burstSameWaId) as { c: number };
+      assert.equal(waUserCount.c, 1);
+
+      const shadowEmailCount = db
+        .prepare(`SELECT COUNT(*) as c FROM users WHERE email = ?`)
+        .get(`wa_${burstSameWaId}@whatsapp.zapp.local`) as { c: number };
+      assert.equal(shadowEmailCount.c, 1);
+
+      for (const id of sameSenderMsgIds) {
+        const msgRow = db
+          .prepare(`SELECT delivery_status FROM whatsapp_messages WHERE wa_message_id = ?`)
+          .get(id) as { delivery_status: string } | undefined;
+        assert.equal(msgRow?.delivery_status, 'processed');
+      }
+
+      // 3) Multiple different WhatsApp senders arriving simultaneously + tenant isolation
+      const multiOutcomes = await Promise.all(
+        multiSenderIds.map((senderWa, idx) =>
+          processIncomingWhatsAppMessage(
+            {
+              messageId: `wamid.multi.${idx}.${crypto.randomUUID()}`,
+              fromWaId: senderWa,
+              profileName: `Sender ${idx}`,
+              phoneDisplay: senderWa,
+              timestamp: new Date().toISOString(),
+              type: 'text',
+              textBody: `/help`,
+            },
+            { waClient: fastClient }
+          )
+        )
+      );
+      for (const out of multiOutcomes) {
+        assert.equal(out.status, 'processed');
+      }
+
+      const resolvedMulti = multiSenderIds.map((wa) => resolveOrCreateWhatsAppUser({ waId: wa }));
+      const uniqueEffectiveIds = new Set(resolvedMulti.map((r) => r.effectiveUser.id));
+      const uniqueShadowIds = new Set(resolvedMulti.map((r) => r.waUser.shadow_user_id));
+      assert.equal(uniqueEffectiveIds.size, multiSenderIds.length);
+      assert.equal(uniqueShadowIds.size, multiSenderIds.length);
+      for (const r of resolvedMulti) {
+        assert.equal(r.isLinked, false);
+        assert.notEqual(r.effectiveUser.id, webUserA);
+        assert.notEqual(r.effectiveUser.id, webUserB);
+      }
+
+      // 4) Simultaneous identity creation + DB unique constraints check
+      const burstResolve = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          Promise.resolve().then(() => resolveOrCreateWhatsAppUser({ waId: burstSameWaId, profileName: 'Concurrent Sender' }))
+        )
+      );
+      assert.equal(new Set(burstResolve.map((r) => r.waUser.shadow_user_id)).size, 1);
+
+      // Direct DB constraint check on duplicate wa_id & duplicate shadow_user_id & duplicate linked_user_id
+      const existingShadow = burstResolve[0].waUser.shadow_user_id;
+      assert.throws(() => {
+        db.prepare(`
+          INSERT INTO whatsapp_users (wa_id, shadow_user_id, created_at, updated_at)
+          VALUES (?, ?, ?, ?)
+        `).run('27825559999', existingShadow, new Date().toISOString(), new Date().toISOString());
+      }, /UNIQUE constraint failed/i);
+
+      // 5) Transaction rollback verification on failure during identity creation
+      const triggerName = 'trg_test_fail_wa_user_insert';
+      try {
+        db.exec(`
+          CREATE TRIGGER ${triggerName}
+          BEFORE INSERT ON whatsapp_users
+          WHEN NEW.wa_id = '${rollbackWaId}'
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated whatsapp_users failure');
+          END;
+        `);
+        assert.throws(
+          () => resolveOrCreateWhatsAppUser({ waId: rollbackWaId, profileName: 'Rollback Check' }),
+          /simulated whatsapp_users failure/i
+        );
+        // Must have rolled back users insert completely (no orphaned shadow user row!)
+        const orphanedUsers = db
+          .prepare(`SELECT COUNT(*) as c FROM users WHERE email = ?`)
+          .get(`wa_${rollbackWaId}@whatsapp.zapp.local`) as { c: number };
+        assert.equal(orphanedUsers.c, 0);
+        const orphanedWa = db
+          .prepare(`SELECT COUNT(*) as c FROM whatsapp_users WHERE wa_id = ?`)
+          .get(rollbackWaId) as { c: number };
+        assert.equal(orphanedWa.c, 0);
+      } finally {
+        db.exec(`DROP TRIGGER IF EXISTS ${triggerName};`);
+      }
+
+      // 6) Bounded SQLITE_BUSY retry unit behavior & non-retryable error transparency
+      let busyAttempts = 0;
+      const retryDelays: number[] = [];
+      const retrySuccess = withSqliteBusyRetry(
+        () => {
+          busyAttempts += 1;
+          if (busyAttempts < 4) {
+            const err = new Error('SQLITE_BUSY: database is locked') as Error & { code?: string };
+            err.code = 'SQLITE_BUSY';
+            throw err;
+          }
+          return 'recovered-ok';
+        },
+        {
+          maxRetries: 5,
+          baseDelayMs: 5,
+          maxDelayMs: 25,
+          sleepFn: (ms) => retryDelays.push(ms),
+        }
+      );
+      assert.equal(retrySuccess, 'recovered-ok');
+      assert.equal(busyAttempts, 4);
+      assert.equal(retryDelays.length, 3);
+
+      let exhaustedAttempts = 0;
+      assert.throws(
+        () =>
+          withSqliteBusyRetry(
+            () => {
+              exhaustedAttempts += 1;
+              const err = new Error('SQLITE_BUSY: database is locked') as Error & { code?: string };
+              err.code = 'SQLITE_BUSY';
+              throw err;
+            },
+            { maxRetries: 2, baseDelayMs: 2, maxDelayMs: 5, sleepFn: () => {} }
+          ),
+        /SQLITE_BUSY/
+      );
+      assert.equal(exhaustedAttempts, 3);
+
+      let nonBusyAttempts = 0;
+      assert.throws(
+        () =>
+          withSqliteBusyRetry(
+            () => {
+              nonBusyAttempts += 1;
+              const err = new Error('SQLITE_CONSTRAINT: UNIQUE constraint failed') as Error & { code?: string };
+              err.code = 'SQLITE_CONSTRAINT';
+              throw err;
+            },
+            { maxRetries: 4, baseDelayMs: 2, maxDelayMs: 5, sleepFn: () => {} }
+          ),
+        /SQLITE_CONSTRAINT/
+      );
+      assert.equal(nonBusyAttempts, 1);
+
+      // 7) Real multi-process SQLite lock contention test (child process holds IMMEDIATE write lock for 150ms)
+      const childScript = `
+        const Database = require('better-sqlite3');
+        const c = new Database(${JSON.stringify(dbPath)}, { timeout: 10000 });
+        c.exec('BEGIN IMMEDIATE;');
+        console.log('LOCKED');
+        setTimeout(() => {
+          c.exec('COMMIT;');
+          c.close();
+          process.exit(0);
+        }, 160);
+      `;
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(process.execPath, ['-e', childScript], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let childStderr = '';
+        let started = false;
+        child.stderr.on('data', (d) => {
+          childStderr += String(d);
+        });
+        child.stdout.on('data', (d) => {
+          if (!started && String(d).includes('LOCKED')) {
+            started = true;
+            // Parent concurrently executes identity creation & inbound processing while child holds DB lock
+            try {
+              const lockRes = resolveOrCreateWhatsAppUser({ waId: lockTestWaId, profileName: 'Lock Contention User' });
+              assert.equal(lockRes.waUser.wa_id, lockTestWaId);
+            } catch (err) {
+              reject(err);
+            }
+          }
+        });
+        child.on('exit', (code) => {
+          if (code !== 0) reject(new Error(`Lock holder exited ${code}: ${childStderr}`));
+          else if (!started) reject(new Error('Lock holder failed to signal LOCKED'));
+          else resolve();
+        });
+      });
+
+      const lockMsgId = `wamid.lockmsg.${crypto.randomUUID()}`;
+      const lockMsgOutcome = await processIncomingWhatsAppMessage(
+        {
+          messageId: lockMsgId,
+          fromWaId: lockTestWaId,
+          profileName: 'Lock Contention User',
+          phoneDisplay: lockTestWaId,
+          timestamp: new Date().toISOString(),
+          type: 'text',
+          textBody: '/help',
+        },
+        { waClient: fastClient }
+      );
+      assert.equal(lockMsgOutcome.status, 'processed');
+      const lockMsgRow = db
+        .prepare(`SELECT delivery_status FROM whatsapp_messages WHERE wa_message_id = ?`)
+        .get(lockMsgId) as { delivery_status: string } | undefined;
+      assert.equal(lockMsgRow?.delivery_status, 'processed');
+
+      // Direct DB constraint check on duplicate linked_user_id (1:1 web-to-WhatsApp binding)
+      assert.throws(() => {
+        const tempShadow1 = crypto.randomUUID();
+        const tempShadow2 = crypto.randomUUID();
+        const tempTarget = crypto.randomUUID();
+        const now = new Date().toISOString();
+        db.transaction(() => {
+          for (const uid of [tempShadow1, tempShadow2, tempTarget]) {
+            db.prepare(`
+              INSERT INTO users (id, email, password_hash, full_name, role, plan_tier, preferred_language, theme_preference, memory_enabled, status, created_at)
+              VALUES (?, ?, 'hash', 'Temp', 'user', 'free', 'en', 'dark', 1, 'active', ?)
+            `).run(uid, `${uid}@tmp.local`, now);
+          }
+          db.prepare(`
+            INSERT INTO whatsapp_users (wa_id, shadow_user_id, linked_user_id, created_at, updated_at)
+            VALUES ('27825558801', ?, ?, ?, ?)
+          `).run(tempShadow1, tempTarget, now, now);
+          db.prepare(`
+            INSERT INTO whatsapp_users (wa_id, shadow_user_id, linked_user_id, created_at, updated_at)
+            VALUES ('27825558802', ?, ?, ?, ?)
+          `).run(tempShadow2, tempTarget, now, now);
+        }).immediate();
+      }, /UNIQUE constraint failed/i);
+
+      // 8) True multi-process simultaneous first-time identity creation race (5 parallel OS processes)
+      const raceWaId = '27825554001';
+      allConcurrencyWaIds.push(raceWaId);
+      const raceWorkers = Array.from({ length: 5 }, () =>
+        new Promise<string>((resolve, reject) => {
+          const workerCode = `
+            import { initDatabase } from './server/db.ts';
+            import { resolveOrCreateWhatsAppUser } from './server/whatsapp/identity.ts';
+            initDatabase();
+            const res = resolveOrCreateWhatsAppUser({ waId: ${JSON.stringify(raceWaId)}, profileName: 'MultiProc Race' });
+            console.log('SHADOW:' + res.waUser.shadow_user_id);
+          `;
+          const child = spawn(
+            process.execPath,
+            ['--import', 'tsx', '--input-type=module', '-e', workerCode],
+            { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }
+          );
+          let out = '';
+          let errOut = '';
+          child.stdout.on('data', (d) => {
+            out += String(d);
+          });
+          child.stderr.on('data', (d) => {
+            errOut += String(d);
+          });
+          child.on('exit', (code) => {
+            const match = out.match(/SHADOW:([^\r\n]+)/);
+            if (code !== 0 || !match) {
+              reject(new Error(`Race worker exited ${code}: ${errOut || out}`));
+            } else {
+              resolve(match[1].trim());
+            }
+          });
+        })
+      );
+      const workerShadows = await Promise.all(raceWorkers);
+      assert.equal(workerShadows.length, 5);
+      assert.equal(new Set(workerShadows).size, 1);
+
+      // Direct second connection read sanity check
+      const verifyConn = new Database(dbPath, { readonly: true });
+      try {
+        const countRow = verifyConn
+          .prepare(`SELECT COUNT(*) as c FROM whatsapp_users WHERE wa_id = ?`)
+          .get(lockTestWaId) as { c: number };
+        assert.equal(countRow.c, 1);
+        const raceCountRow = verifyConn
+          .prepare(`SELECT COUNT(*) as c FROM whatsapp_users WHERE wa_id = ?`)
+          .get(raceWaId) as { c: number };
+        assert.equal(raceCountRow.c, 1);
+      } finally {
+        verifyConn.close();
+      }
+    } finally {
+      if (prevEnabled === undefined) delete process.env.WHATSAPP_ENABLED;
+      else process.env.WHATSAPP_ENABLED = prevEnabled;
+
+      const placeholders = allConcurrencyWaIds.map(() => '?').join(',');
+      const shadowRows = db
+        .prepare(`SELECT shadow_user_id FROM whatsapp_users WHERE wa_id IN (${placeholders})`)
+        .all(...allConcurrencyWaIds) as Array<{ shadow_user_id: string }>;
+      db.prepare(`DELETE FROM whatsapp_messages WHERE wa_id IN (${placeholders})`).run(...allConcurrencyWaIds);
+      db.prepare(`DELETE FROM whatsapp_users WHERE wa_id IN (${placeholders})`).run(...allConcurrencyWaIds);
+      for (const s of shadowRows) {
+        db.prepare(`DELETE FROM users WHERE id = ?`).run(s.shadow_user_id);
+      }
+    }
   });
 });
