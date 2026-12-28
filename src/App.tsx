@@ -2,8 +2,11 @@ import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdminView } from './components/AdminView';
 import { AuthScreen } from './components/AuthScreen';
+import { AutonomyCoreView } from './components/AutonomyCoreView';
 import { ChatWorkspace } from './components/ChatWorkspace';
+import { CollectiveDebateView } from './components/CollectiveDebateView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { OwnerCommandCentre } from './components/OwnerCommandCentre';
 import { ProjectsView } from './components/ProjectsView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar, type WorkspaceSection } from './components/Sidebar';
@@ -101,12 +104,15 @@ export default function App() {
   }, [user]);
 
   const loadWorkspaceData = useCallback(async () => {
+    const isAdmin = user?.role === 'admin';
     const [modelsRes, convsRes, projectsRes, memRes, wsRes] = await Promise.all([
       api.getModelsAndTools(),
       api.getConversations({ q: searchQuery, archived: showArchived }),
       api.getProjects(),
       api.getMemories(),
-      api.getWorkspaces().catch(() => ({ workspaces: [] as AgentWorkspace[], agents: [] as AgentDefinition[] })),
+      isAdmin
+        ? api.getWorkspaces().catch(() => ({ workspaces: [] as AgentWorkspace[], agents: [] as AgentDefinition[] }))
+        : Promise.resolve({ workspaces: [] as AgentWorkspace[], agents: [] as AgentDefinition[] }),
     ]);
 
     setPresets(modelsRes.presets);
@@ -120,13 +126,14 @@ export default function App() {
     if (wsRes.agents.length > 0) setAgents(wsRes.agents);
     if (memRes.personaProfile) setPersonaProfile(memRes.personaProfile);
     return { convs: convsRes.conversations, projects: projectsRes.projects, memories: memRes.memories };
-  }, [searchQuery, showArchived]);
+  }, [searchQuery, showArchived, user?.role]);
 
   const refreshWorkspaces = useCallback(async () => {
+    if (user?.role !== 'admin') return;
     const wsRes = await api.getWorkspaces();
     setWorkspaces(wsRes.workspaces);
     setAgents(wsRes.agents);
-  }, []);
+  }, [user?.role]);
 
   useEffect(() => {
     api
@@ -217,6 +224,19 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, () => {});
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    if (!user || user.role === 'admin') return;
+    if (
+      activeSection === 'collective' ||
+      activeSection === 'workspaces' ||
+      activeSection === 'autonomy' ||
+      activeSection === 'owner_command' ||
+      activeSection === 'admin'
+    ) {
+      setActiveSection('chat');
+    }
+  }, [user, activeSection]);
 
   const handleRefreshConversations = useCallback(
     async (selectId?: string) => {
@@ -439,8 +459,22 @@ export default function App() {
         />
       )}
 
-      {activeSection === 'workspaces' && (
+      {activeSection === 'collective' && user.role === 'admin' && (
+        <CollectiveDebateView
+          user={user}
+          onOpenMobileMenu={() => setMobileMenuOpen((v) => !v)}
+        />
+      )}
+
+      {activeSection === 'workspaces' && user.role === 'admin' && (
         <WorkspacesView
+          onOpenMobileMenu={() => setMobileMenuOpen((v) => !v)}
+        />
+      )}
+
+      {activeSection === 'autonomy' && user.role === 'admin' && (
+        <AutonomyCoreView
+          user={user}
           onOpenMobileMenu={() => setMobileMenuOpen((v) => !v)}
         />
       )}
@@ -506,6 +540,13 @@ export default function App() {
             setMemories(res.memories);
             if (res.personaProfile) setPersonaProfile(res.personaProfile);
           }}
+        />
+      )}
+
+      {activeSection === 'owner_command' && user.role === 'admin' && (
+        <OwnerCommandCentre
+          user={user}
+          onOpenMobileMenu={() => setMobileMenuOpen((v) => !v)}
         />
       )}
 

@@ -1,0 +1,37 @@
+version: 2
+updates:
+  # Node.js dependencies — group patch/minor separately from major upgrades
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 6
+    groups:
+      safe-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # Never auto-open noisy major bumps without explicit compatibility review
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # Python scientific stack
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 4
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # GitHub Actions security pinning
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 4

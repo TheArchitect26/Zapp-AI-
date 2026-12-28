@@ -24,6 +24,23 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Zapp AI ErrorBoundary caught error:', error, errorInfo);
+    try {
+      fetch('/api/autonomy/incidents/client-error', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ZappAI',
+        },
+        body: JSON.stringify({
+          component: 'react-error-boundary',
+          message: String(error?.message || 'Unexpected frontend error').slice(0, 500),
+          stack: String(errorInfo?.componentStack || error?.stack || '').slice(0, 2500),
+          route: window.location.pathname,
+        }),
+      }).catch(() => {});
+    } catch {
+      // Never throw inside ErrorBoundary
+    }
   }
 
   render() {

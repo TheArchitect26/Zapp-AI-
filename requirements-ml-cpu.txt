@@ -1,0 +1,9 @@
+# Zapp AI — Optional Deep Learning & Autodiff Python Frameworks (CPU-only builds)
+# Install ONLY on hosts with sufficient RAM (>= 4 GB free) and disk (>= 6 GB free).
+# For NVIDIA GPU hosts, replace the PyTorch extra-index-url with the matching CUDA wheel index.
+# On low-memory hosts, leave this tier uninstalled; Zapp's capability probe reports missing packages honestly.
+
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.5.1+cpu
+tensorflow-cpu==2.18.0; python_version < "3.13"
+jax[cpu]==0.4.35

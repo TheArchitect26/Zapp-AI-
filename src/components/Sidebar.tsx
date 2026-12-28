@@ -2,11 +2,13 @@ import {
   Archive,
   Briefcase,
   Check,
+  Cpu,
   CreditCard,
   FolderKanban,
   MessageSquare,
   MessageSquarePlus,
   MoreHorizontal,
+  Network,
   PanelLeftClose,
   Pencil,
   Pin,
@@ -14,6 +16,7 @@ import {
   Search,
   Settings,
   Shield,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -24,7 +27,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 import { SidebarFooter } from './SidebarFooter';
 import { ZappLogo } from './ZappLogo';
 
-export type WorkspaceSection = 'chat' | 'workspaces' | 'projects' | 'tools' | 'billing' | 'settings' | 'admin';
+export type WorkspaceSection = 'chat' | 'collective' | 'workspaces' | 'autonomy' | 'projects' | 'tools' | 'billing' | 'settings' | 'admin' | 'owner_command';
 
 interface SidebarProps {
   user: SafeUser;
@@ -99,15 +102,20 @@ export function Sidebar({
   };
 
   const navItems: Array<{ id: WorkspaceSection; label: string; icon: typeof MessageSquare }> = [
-    { id: 'workspaces', label: 'Workspaces', icon: Briefcase },
     { id: 'projects', label: 'Projects', icon: FolderKanban },
     { id: 'tools', label: 'AI Tools', icon: Sparkles },
     { id: 'billing', label: 'Plans & Usage', icon: CreditCard },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
-  // Show Admin strictly for admin users
+  // Show internal agent, orchestration, Core Engine, MCY Command Centre, and Admin strictly for authenticated admins
   if (user.role === 'admin') {
+    navItems.unshift(
+      { id: 'collective', label: 'Collective AI', icon: Network },
+      { id: 'workspaces', label: 'Workspaces', icon: Briefcase },
+      { id: 'autonomy', label: 'Core Engine', icon: Cpu }
+    );
+    navItems.push({ id: 'owner_command', label: 'MCY Command', icon: ShieldCheck });
     navItems.push({ id: 'admin', label: 'Admin', icon: Shield });
   }
 

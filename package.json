@@ -10,6 +10,12 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test": "npx tsx --test tests/*.test.ts",
+    "verify:deps": "node deploy/verify-dependencies.mjs --strict-node",
+    "verify:env": "node deploy/verify-env.mjs",
+    "verify:health": "node deploy/health-check.mjs",
+    "artifact:manifest": "node deploy/generate-artifact-manifest.mjs",
+    "security:audit": "node scripts/security-audit-ci.mjs",
     "cap:sync": "npm run build && npx cap sync android"
   },
   "dependencies": {

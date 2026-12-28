@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { AgentWorkspace, PresetId, ProjectItem, ToolDefinition } from '../types';
-import { getModelIcon, getShortModelLabel } from './ModelSheet';
+import { getModelIcon, getShortModelLabel, type PublicProfileChoice } from './ModelSheet';
 import { getWorkspaceIcon } from './WorkspaceSheet';
 
 export interface HeaderProps {
@@ -21,6 +21,9 @@ export interface HeaderProps {
   onExpandDesktopSidebar: () => void;
   activeWorkspace: AgentWorkspace | undefined;
   selectedPreset: PresetId;
+  selectedProfile?: PublicProfileChoice;
+  selectedProfileLabel?: string;
+  showWorkspaceSelector?: boolean;
   onOpenWorkspaceSheet: () => void;
   onOpenModelSheet: () => void;
   trackerOpen: boolean;
@@ -40,6 +43,9 @@ export function Header({
   onExpandDesktopSidebar,
   activeWorkspace,
   selectedPreset,
+  selectedProfile,
+  selectedProfileLabel,
+  showWorkspaceSelector = false,
   onOpenWorkspaceSheet,
   onOpenModelSheet,
   trackerOpen,
@@ -71,8 +77,8 @@ export function Header({
   }, [overflowOpen]);
 
   const WsIcon = getWorkspaceIcon(activeWorkspace?.id || '');
-  const ModelIcon = getModelIcon(selectedPreset);
-  const shortModelLabel = getShortModelLabel(selectedPreset);
+  const ModelIcon = getModelIcon(selectedPreset, selectedProfile);
+  const shortModelLabel = selectedProfileLabel || getShortModelLabel(selectedPreset, selectedProfile);
   const workspaceName = activeWorkspace?.name || 'General Intelligence';
 
   return (
@@ -103,29 +109,31 @@ export function Header({
           )}
         </div>
 
-        {/* Slot 2 & 3: [workspace pill, flexible width] [model pill] */}
+        {/* Slot 2 & 3: clean Zapp model pill (workspace pill visible strictly to admins) */}
         <div className="flex flex-1 min-w-0 items-center gap-2">
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={onOpenWorkspaceSheet}
-            aria-label={`Workspace: ${workspaceName}. Change workspace`}
-            className="inline-flex min-h-[44px] min-w-0 flex-1 sm:flex-initial items-center gap-2 rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] px-3 py-2 text-[14px] font-medium text-[var(--zapp-text-primary)] hover:border-[var(--zapp-border-strong)] active:scale-[0.98] transition-all disabled:opacity-60"
-          >
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#1F6FFF]/15 text-[#1F6FFF]">
-              <WsIcon className="h-3.5 w-3.5" />
-            </span>
-            <span className="truncate max-w-[14ch] sm:max-w-[24ch] text-left">
-              {workspaceName}
-            </span>
-            <ChevronDown className="h-4 w-4 shrink-0 text-[var(--zapp-text-muted)] ml-auto" />
-          </button>
+          {showWorkspaceSelector && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={onOpenWorkspaceSheet}
+              aria-label={`Workspace: ${workspaceName}. Change workspace`}
+              className="inline-flex min-h-[44px] min-w-0 flex-1 sm:flex-initial items-center gap-2 rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] px-3 py-2 text-[14px] font-medium text-[var(--zapp-text-primary)] hover:border-[var(--zapp-border-strong)] active:scale-[0.98] transition-all disabled:opacity-60"
+            >
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#1F6FFF]/15 text-[#1F6FFF]">
+                <WsIcon className="h-3.5 w-3.5" />
+              </span>
+              <span className="truncate max-w-[14ch] sm:max-w-[24ch] text-left">
+                {workspaceName}
+              </span>
+              <ChevronDown className="h-4 w-4 shrink-0 text-[var(--zapp-text-muted)] ml-auto" />
+            </button>
+          )}
 
           <button
             type="button"
             disabled={disabled}
             onClick={onOpenModelSheet}
-            aria-label={`AI model: ${shortModelLabel}. Change model`}
+            aria-label={`Zapp model: ${shortModelLabel}. Change model`}
             className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] px-3 py-2 text-[14px] font-medium text-[var(--zapp-text-primary)] hover:border-[var(--zapp-border-strong)] active:scale-[0.98] transition-all disabled:opacity-60"
           >
             <ModelIcon className="h-4 w-4 shrink-0 text-[#1F6FFF]" />

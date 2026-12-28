@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { requireAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireAdmin, requireAuth, type AuthenticatedRequest } from '../auth.ts';
 import {
   discoverOpenRouterModels,
   getAllProviderHealth,
@@ -89,19 +89,20 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
 
     try {
       const googleWorkspaceToken = req.header('x-google-workspace-token')?.trim() || undefined;
+      const isAdmin = user.role === 'admin';
       const result = await executeGenerateChatTurn({
         user,
         conversationId: body.conversationId,
         message: body.message,
         preset: parsePreset(body.preset),
-        preferredProvider: parseOptionalProvider(body.preferredProvider),
+        preferredProvider: isAdmin ? parseOptionalProvider(body.preferredProvider) : undefined,
         projectId: body.projectId,
         toolId: body.toolId,
         attachmentIds: body.attachmentIds,
         webResearch: body.webResearch,
         regenerate: body.regenerate,
-        workspaceId: body.workspaceId,
-        orchestrationMode: parseOptionalMode(body.orchestrationMode),
+        workspaceId: isAdmin ? body.workspaceId : undefined,
+        orchestrationMode: isAdmin ? parseOptionalMode(body.orchestrationMode) : 'auto',
         googleWorkspaceToken,
       });
       res.json(result);
@@ -145,20 +146,21 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
 
     try {
       const googleWorkspaceToken = req.header('x-google-workspace-token')?.trim() || undefined;
+      const isAdmin = user.role === 'admin';
       await executeStreamingChatTurn(
         {
           user,
           conversationId: body.conversationId,
           message: body.message,
           preset: parsePreset(body.preset),
-          preferredProvider: parseOptionalProvider(body.preferredProvider),
+          preferredProvider: isAdmin ? parseOptionalProvider(body.preferredProvider) : undefined,
           projectId: body.projectId,
           toolId: body.toolId,
           attachmentIds: body.attachmentIds,
           webResearch: body.webResearch,
           regenerate: body.regenerate,
-          workspaceId: body.workspaceId,
-          orchestrationMode: parseOptionalMode(body.orchestrationMode),
+          workspaceId: isAdmin ? body.workspaceId : undefined,
+          orchestrationMode: isAdmin ? parseOptionalMode(body.orchestrationMode) : 'auto',
           googleWorkspaceToken,
         },
         res,
@@ -204,20 +206,21 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
 
     try {
       const googleWorkspaceToken = req.header('x-google-workspace-token')?.trim() || undefined;
+      const isAdmin = user.role === 'admin';
       await executeStreamingChatTurn(
         {
           user,
           conversationId: body.conversationId,
           message: body.message,
           preset: parsePreset(body.preset),
-          preferredProvider: parseOptionalProvider(body.preferredProvider),
+          preferredProvider: isAdmin ? parseOptionalProvider(body.preferredProvider) : undefined,
           projectId: body.projectId,
           toolId: body.toolId,
           attachmentIds: body.attachmentIds,
           webResearch: body.webResearch,
           regenerate: body.regenerate,
-          workspaceId: body.workspaceId,
-          orchestrationMode: parseOptionalMode(body.orchestrationMode),
+          workspaceId: isAdmin ? body.workspaceId : undefined,
+          orchestrationMode: isAdmin ? parseOptionalMode(body.orchestrationMode) : 'auto',
           voiceMode: true,
           voiceId: body.voiceId,
           modelId: body.modelId,
@@ -314,7 +317,7 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
     }
   });
 
-  router.get('/providers', requireAuth, async (_req: AuthenticatedRequest, res) => {
+  router.get('/providers', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res) => {
     const config = getOrchestrationConfig();
     const providers = getProviderCatalog().map((p) => {
       const adapter = getProviderAdapter(p.id);
@@ -367,9 +370,18 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
   });
 
   router.get('/health', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const isAdmin = req.user?.role === 'admin';
+    if (!isAdmin) {
+      res.json({
+        ok: true,
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
     const providers = getProviderCatalog();
     const snapshots = getAllProviderHealth(providers);
-    const shouldProbe = req.query.probe === '1' && req.user?.role === 'admin';
+    const shouldProbe = req.query.probe === '1';
 
     let probes: Array<Awaited<ReturnType<ReturnType<typeof getProviderAdapter>['healthCheck']>>> = [];
     if (shouldProbe) {

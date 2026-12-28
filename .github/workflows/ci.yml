@@ -6,9 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -19,30 +27,73 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Setup Bun for lockfile audit
+      - name: Setup Bun for reproducible lockfile installs & audit
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
 
-      - name: Install dependencies
-        run: npm install --legacy-peer-deps --no-audit --no-fund
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
-      - name: Security secret scan, dependency triage gate & SBOM
+      - name: Cache Bun package store
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Install Node.js dependencies from committed lockfile
+        run: bun install --frozen-lockfile
+
+      - name: Verify Python syntax & core stdlib tools
+        run: |
+          python3 -m py_compile quant_core/risk_execution_engine.py
+          INSTALL_PYTHON_DEV=true INSTALL_PYTHON_ML_CPU=false bash deploy/setup-python-venv.sh
+
+      - name: Verify Node.js & Python dependencies honestly
+        run: node deploy/verify-dependencies.mjs --strict-node --strict-python-core
+
+      - name: Validate environment template & CI configuration
+        run: node deploy/verify-env.mjs --mode=ci
+
+      - name: Security secret scan, dependency triage gate & CycloneDX SBOM
         run: node scripts/security-audit-ci.mjs
+
+      - name: Python dependency vulnerability check (advisory)
+        run: |
+          if [ -x .venv/bin/pip-audit ]; then
+            .venv/bin/pip-audit -r requirements.txt || echo "pip-audit reported advisories (review before production)"
+          fi
 
       - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Run full security, isolation, orchestration, and regression tests
+      - name: ESLint static check
+        run: npx eslint .
+
+      - name: Run full security, isolation, orchestration, knowledge & regression tests
         run: npx tsx --test tests/*.test.ts
 
       - name: Production Vite build
         run: npm run build
 
+      - name: Generate SHA-256 build artifact integrity manifest
+        run: node deploy/generate-artifact-manifest.mjs
+
       - name: Validate Docker Compose & isolated sandbox worker images
         run: |
           docker compose config --quiet
-          docker build -t zapp-ai:ci .
+          docker build \
+            --build-arg DEPLOY_COMMIT_SHA=${{ github.sha }} \
+            --build-arg DEPLOY_VERSION=${{ github.run_number }} \
+            -t zapp-ai:ci .
           docker build -t zapp-sandbox-worker:ci -f sandbox-worker/Dockerfile .
 
       - name: Verify OS-level sandbox isolation in privileged Linux & isolated worker containers
@@ -93,8 +144,11 @@ jobs:
               setTimeout(() => process.exit(2), 1500);
             "
 
-      - name: Upload CycloneDX SBOM artifact
+      - name: Upload SBOM & build integrity manifest artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zapp-ai-sbom-cdx
-          path: artifacts/sbom.cdx.json
+          name: zapp-ai-release-artifacts
+          path: |
+            artifacts/sbom.cdx.json
+            artifacts/build-manifest.json
+          retention-days: 30

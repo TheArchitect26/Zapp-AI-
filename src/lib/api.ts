@@ -85,7 +85,7 @@ const DEFAULT_HEADERS: Record<string, string> = {
 
 let memorySessionToken: string | null = null;
 
-function getStoredSessionToken(): string | null {
+export function getStoredSessionToken(): string | null {
   return memorySessionToken;
 }
 

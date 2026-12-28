@@ -69,6 +69,17 @@ import { createOrchestrationRouter } from './server/routes/orchestration.ts';
 import { createToolsRouter } from './server/routes/tools.ts';
 import { createWhatsAppUserRouter, createWhatsAppWebhookRouter } from './server/routes/whatsapp.ts';
 import { createMasterWorkspacesRouter } from './server/routes/workspaces.ts';
+import { createAutonomyRouter } from './server/routes/autonomy.ts';
+import { createCollectiveRouter } from './server/routes/collective.ts';
+import { createOwnerRouter } from './server/routes/owner.ts';
+import { createZappPublicRouter } from './server/routes/zapp.ts';
+import { startScheduledAlgorithmAudits } from './server/intelligence/auditor.ts';
+import { ensureConnectorRegistrySeeded } from './server/knowledge/connectors.ts';
+import {
+  incidentTelemetryMiddleware,
+  recordIncident,
+  startContinuousMonitoring,
+} from './server/services/incident-monitor.ts';
 import { recoverInterruptedWorkspaceTasks } from './server/services/workspace-executor.ts';
 import { getOrchestrationRunSnapshot } from './server/agents/orchestrator.ts';
 import { getWorkspaceByIdForUser } from './server/agents/registry.ts';
@@ -118,6 +129,7 @@ import {
 import { ZAPP_TOOLS } from './shared/tools.ts';
 
 initDatabase();
+ensureConnectorRegistrySeeded();
 recoverInterruptedWorkspaceTasks();
 
 const app = express();
@@ -293,6 +305,11 @@ app.use('/api', createOrchestrationRouter(checkRateLimit));
 app.use('/api', createToolsRouter(checkRateLimit));
 app.use('/api', createWhatsAppUserRouter(checkRateLimit));
 app.use('/api', createMasterWorkspacesRouter(checkRateLimit));
+app.use('/api', incidentTelemetryMiddleware);
+app.use('/api', createAutonomyRouter(checkRateLimit));
+app.use('/api', createCollectiveRouter(checkRateLimit));
+app.use('/api', createOwnerRouter(checkRateLimit));
+app.use('/api', createZappPublicRouter(checkRateLimit));
 
 // ==================== AUTH ROUTES ====================
 
@@ -2425,6 +2442,17 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
     return;
   }
   logSystemError({ source: 'express-error', message: sanitizeErrorMessage(err) });
+  try {
+    recordIncident({
+      sourceType: 'backend_exception',
+      severity: 'high',
+      component: 'express-error-handler',
+      errorMessage: sanitizeErrorMessage(err),
+      stackTrace: err instanceof Error ? err.stack || '' : '',
+    });
+  } catch {
+    // Non-fatal
+  }
   if (!res.headersSent) {
     res.status(500).json({ error: 'An unexpected server error occurred.' });
   }
@@ -2435,6 +2463,8 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
+  startContinuousMonitoring(60_000);
+  startScheduledAlgorithmAudits(6 * 60 * 60 * 1000);
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {

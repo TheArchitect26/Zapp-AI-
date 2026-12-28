@@ -654,9 +654,14 @@ describe('Zapp AI Full-App & Every-Agent End-to-End Simulation Suite', () => {
     });
     assert.equal(refundedResult.summary.totalRemaining, settled.summary.totalRemaining);
 
-    // 5. HTTP GET /api/workspaces returns all 6 preset workspaces and 7+ agents cleanly
-    const wsHttpRes = await fetch(`${baseUrl}/api/workspaces`, {
+    // 5. Ordinary user (proToken) is strictly blocked (403) from internal /api/workspaces while admin retains full access
+    const nonAdminWsRes = await fetch(`${baseUrl}/api/workspaces`, {
       headers: { Authorization: `Bearer ${proToken}` },
+    });
+    assert.equal(nonAdminWsRes.status, 403);
+
+    const wsHttpRes = await fetch(`${baseUrl}/api/workspaces`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(wsHttpRes.status, 200);
     const wsHttpJson = (await wsHttpRes.json()) as {
@@ -669,13 +674,11 @@ describe('Zapp AI Full-App & Every-Agent End-to-End Simulation Suite', () => {
     assert.ok(wsHttpJson.agents.length >= 7);
     assert.equal(getWorkspaceByIdForUser(proUserId, null).id, 'ws-general-intelligence');
 
-    // 6. HTTP GET /api/conversations/:id/runs returns all switched-workspace runs cleanly
+    // 6. Ordinary user blocked (403) from internal orchestration run logs
     const convRunsRes = await fetch(`${baseUrl}/api/conversations/${convSharedId}/runs`, {
       headers: { Authorization: `Bearer ${proToken}` },
     });
-    assert.equal(convRunsRes.status, 200);
-    const convRunsJson = (await convRunsRes.json()) as { runs: Array<{ workspaceId: string }> };
-    assert.ok(convRunsJson.runs.length >= 16);
+    assert.equal(convRunsRes.status, 403);
   });
 
   it('supports consensus mode, forces Judge review on consensus even if reviewMode is none, and triggers revision when Judge detects conflict/insufficient agreement', async () => {

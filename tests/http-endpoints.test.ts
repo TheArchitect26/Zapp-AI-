@@ -77,8 +77,23 @@ describe('AI & Phase 3 HTTP Endpoints Security & Contract Tests', () => {
   });
 
   it('returns sanitized /api/ai/providers and /api/ai/health without leaking API keys', async () => {
-    const provRes = await fetch(`${baseUrl}/api/ai/providers`, {
+    // Ordinary users are blocked from internal provider pool diagnostics
+    const userProvRes = await fetch(`${baseUrl}/api/ai/providers`, {
       headers: { Authorization: `Bearer ${regularToken}` },
+    });
+    assert.equal(userProvRes.status, 403);
+
+    const userHealthRes = await fetch(`${baseUrl}/api/ai/health`, {
+      headers: { Authorization: `Bearer ${regularToken}` },
+    });
+    assert.equal(userHealthRes.status, 200);
+    const userHealthJson = (await userHealthRes.json()) as { ok: boolean; providers?: unknown };
+    assert.equal(userHealthJson.ok, true);
+    assert.equal(userHealthJson.providers, undefined);
+
+    // Admins retain full sanitized provider pool and health visibility without leaking keys
+    const provRes = await fetch(`${baseUrl}/api/ai/providers`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(provRes.status, 200);
     const provJson = (await provRes.json()) as {
@@ -90,7 +105,7 @@ describe('AI & Phase 3 HTTP Endpoints Security & Contract Tests', () => {
     assert.equal(JSON.stringify(provJson).includes('AIza'), false);
 
     const healthRes = await fetch(`${baseUrl}/api/ai/health`, {
-      headers: { Authorization: `Bearer ${regularToken}` },
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as { ok: boolean; providers: Array<{ provider_id: string }> };

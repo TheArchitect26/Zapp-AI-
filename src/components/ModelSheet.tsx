@@ -1,61 +1,93 @@
-import { Brain, Check, Eye, Globe, Lock, X, Zap } from 'lucide-react';
+import { Brain, Check, Code2, Eye, Globe, Lock, X, Zap } from 'lucide-react';
 import { useEffect, useRef, useState, type TouchEvent } from 'react';
 import type { ModelPresetInfo, PresetId } from '../types';
+
+export type PublicProfileChoice = 'instant' | 'advanced' | 'research' | 'developer';
 
 export interface ModelSheetProps {
   open: boolean;
   onClose: () => void;
   presets: ModelPresetInfo[];
   selectedPreset: PresetId;
+  selectedProfile?: PublicProfileChoice;
   onSelectPreset: (preset: PresetId) => void;
+  onSelectProfile?: (profile: PublicProfileChoice, backingPreset: PresetId) => void;
   onOpenBilling: () => void;
 }
+
+const PUBLIC_PROFILE_OPTIONS: Array<{
+  id: PublicProfileChoice;
+  backingPresetId: PresetId;
+  displayName: string;
+  shortLabel: string;
+  oneLine: string;
+  detailLine: string;
+  icon: typeof Zap;
+}> = [
+  {
+    id: 'instant',
+    backingPresetId: 'zapp-fast',
+    displayName: 'Zapp Instant',
+    shortLabel: 'Zapp Instant',
+    oneLine: 'Fast, helpful answers for everyday chat, greetings, and quick explanations.',
+    detailLine: 'Fast · Everyday assistance',
+    icon: Zap,
+  },
+  {
+    id: 'advanced',
+    backingPresetId: 'zapp-reason',
+    displayName: 'Zapp Advanced',
+    shortLabel: 'Zapp Advanced',
+    oneLine: 'Deeper reasoning, planning, and cross-checked answers for complex questions.',
+    detailLine: 'Deep reasoning · Cross-checked',
+    icon: Brain,
+  },
+  {
+    id: 'research',
+    backingPresetId: 'zapp-research',
+    displayName: 'Zapp Research',
+    shortLabel: 'Zapp Research',
+    oneLine: 'Current information and fact-checking backed by verifiable web sources.',
+    detailLine: 'Live search · Verified sources',
+    icon: Globe,
+  },
+  {
+    id: 'developer',
+    backingPresetId: 'zapp-reason',
+    displayName: 'Zapp Developer',
+    shortLabel: 'Zapp Developer',
+    oneLine: 'Coding, debugging, system architecture, mathematics, and data analysis.',
+    detailLine: 'Coding & math · Technical checks',
+    icon: Code2,
+  },
+];
 
 const MODEL_META: Record<
   PresetId,
   {
     shortLabel: string;
-    oneLine: string;
-    speedDepth: string;
-    creditHint: string;
     icon: typeof Zap;
   }
 > = {
-  'zapp-fast': {
-    shortLabel: 'Fast',
-    oneLine: 'Quick everyday answers, drafts & summaries',
-    speedDepth: 'Instant · Light depth',
-    creditHint: '~1x credits (Lowest)',
-    icon: Zap,
-  },
-  'zapp-reason': {
-    shortLabel: 'Reason',
-    oneLine: 'Step-by-step thinking for coding & strategy',
-    speedDepth: 'Thoughtful · Deep logic',
-    creditHint: '~2.3x credits',
-    icon: Brain,
-  },
-  'zapp-research': {
-    shortLabel: 'Research',
-    oneLine: 'Live South African & global web sources',
-    speedDepth: 'Live web · Cited',
-    creditHint: '~1.5x credits',
-    icon: Globe,
-  },
-  'zapp-vision': {
-    shortLabel: 'Vision',
-    oneLine: 'Analyze images, receipts, PDFs & scans',
-    speedDepth: 'Multimodal · Visual',
-    creditHint: '~2x credits',
-    icon: Eye,
-  },
+  'zapp-fast': { shortLabel: 'Zapp Instant', icon: Zap },
+  'zapp-reason': { shortLabel: 'Zapp Advanced', icon: Brain },
+  'zapp-research': { shortLabel: 'Zapp Research', icon: Globe },
+  'zapp-vision': { shortLabel: 'Zapp Instant', icon: Eye },
 };
 
-export function getShortModelLabel(presetId: PresetId): string {
-  return MODEL_META[presetId]?.shortLabel || 'Fast';
+export function getShortModelLabel(presetId: PresetId, profile?: PublicProfileChoice): string {
+  if (profile === 'developer') return 'Zapp Developer';
+  if (profile === 'advanced') return 'Zapp Advanced';
+  if (profile === 'research') return 'Zapp Research';
+  if (profile === 'instant') return 'Zapp Instant';
+  return MODEL_META[presetId]?.shortLabel || 'Zapp Instant';
 }
 
-export function getModelIcon(presetId: PresetId) {
+export function getModelIcon(presetId: PresetId, profile?: PublicProfileChoice) {
+  if (profile === 'developer') return Code2;
+  if (profile === 'advanced') return Brain;
+  if (profile === 'research') return Globe;
+  if (profile === 'instant') return Zap;
   return MODEL_META[presetId]?.icon || Zap;
 }
 
@@ -64,7 +96,9 @@ export function ModelSheet({
   onClose,
   presets,
   selectedPreset,
+  selectedProfile,
   onSelectPreset,
+  onSelectProfile,
   onOpenBilling,
 }: ModelSheetProps) {
   const [dragY, setDragY] = useState(0);
@@ -83,6 +117,14 @@ export function ModelSheet({
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const activeProfile: PublicProfileChoice =
+    selectedProfile ||
+    (selectedPreset === 'zapp-reason'
+      ? 'advanced'
+      : selectedPreset === 'zapp-research'
+      ? 'research'
+      : 'instant');
 
   const handleTouchStart = (e: TouchEvent) => {
     touchStartYRef.current = e.touches[0]?.clientY ?? null;
@@ -110,17 +152,15 @@ export function ModelSheet({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Choose AI model"
+      aria-label="Choose Zapp model"
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center"
     >
-      {/* Dimmed backdrop */}
       <div
         onClick={onClose}
         aria-hidden="true"
         className="fixed inset-0 bg-black/65 backdrop-blur-xs transition-opacity duration-200"
       />
 
-      {/* Themed Bottom Sheet */}
       <div
         style={{
           transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
@@ -141,10 +181,10 @@ export function ModelSheet({
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="font-display text-lg font-semibold text-[var(--zapp-text-primary)]">
-                Choose AI model
+                Choose Zapp
               </h2>
               <p className="text-[13px] text-[var(--zapp-text-secondary)]">
-                Pick speed, reasoning depth, or live web research.
+                Same intelligence, tailored to what you are working on.
               </p>
             </div>
             <button
@@ -159,16 +199,16 @@ export function ModelSheet({
         </div>
 
         <div className="flex-1 overflow-y-auto px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-2.5">
-          {presets.map((preset) => {
-            const meta = MODEL_META[preset.preset_id] || MODEL_META['zapp-fast'];
-            const Icon = meta.icon;
-            const isSelected = selectedPreset === preset.preset_id;
-            const isLocked = preset.plan_allowed === false;
-            const isUnavailable = !preset.available;
+          {PUBLIC_PROFILE_OPTIONS.map((option) => {
+            const backingInfo = presets.find((p) => p.preset_id === option.backingPresetId);
+            const Icon = option.icon;
+            const isSelected = activeProfile === option.id;
+            const isLocked = backingInfo ? backingInfo.plan_allowed === false : false;
+            const isUnavailable = backingInfo ? !backingInfo.available : false;
 
             return (
               <div
-                key={preset.preset_id}
+                key={option.id}
                 className={`rounded-2xl border p-4 transition-all duration-150 ${
                   isSelected
                     ? 'border-[#1F6FFF] bg-[#1F6FFF]/10 ring-1 ring-[#1F6FFF]/30'
@@ -184,7 +224,11 @@ export function ModelSheet({
                       onOpenBilling();
                       return;
                     }
-                    onSelectPreset(preset.preset_id);
+                    if (onSelectProfile) {
+                      onSelectProfile(option.id, option.backingPresetId);
+                    } else {
+                      onSelectPreset(option.backingPresetId);
+                    }
                     onClose();
                   }}
                   className="flex w-full items-start gap-3.5 text-left active:scale-[0.99] transition-transform disabled:cursor-not-allowed"
@@ -203,7 +247,7 @@ export function ModelSheet({
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="text-[15px] font-semibold text-[var(--zapp-text-primary)]">
-                          {preset.display_name}
+                          {option.displayName}
                         </span>
                         {isLocked && (
                           <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[12px] font-medium text-amber-400">
@@ -229,15 +273,11 @@ export function ModelSheet({
                     </div>
 
                     <p className="mt-1 text-[14px] text-[var(--zapp-text-secondary)] leading-snug">
-                      {meta.oneLine}
+                      {option.oneLine}
                     </p>
 
-                    <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-[var(--zapp-text-muted)]">
-                      <span>{meta.speedDepth}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums text-[var(--zapp-text-secondary)]">
-                        {meta.creditHint}
-                      </span>
+                    <div className="mt-2 text-[13px] text-[var(--zapp-text-muted)]">
+                      {option.detailLine}
                     </div>
                   </div>
                 </button>

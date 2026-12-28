@@ -41,7 +41,7 @@ import { AgentProgressPanel } from './AgentProgressPanel';
 import { Composer, type SuggestionCardItem } from './Composer';
 import { Header } from './Header';
 import { MarkdownRenderer } from './MarkdownRenderer';
-import { ModelSheet } from './ModelSheet';
+import { ModelSheet, type PublicProfileChoice } from './ModelSheet';
 import { ProjectTrackerPanel } from './ProjectTrackerPanel';
 import { WorkspaceSheet } from './WorkspaceSheet';
 import { ZappLogo } from './ZappLogo';
@@ -346,6 +346,13 @@ export function ChatWorkspace({
   const [exportSuccessMsgId, setExportSuccessMsgId] = useState<string | null>(null);
   const [workspaceSheetOpen, setWorkspaceSheetOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  const [selectedPublicProfile, setSelectedPublicProfile] = useState<PublicProfileChoice>(() =>
+    selectedPreset === 'zapp-reason'
+      ? 'advanced'
+      : selectedPreset === 'zapp-research'
+      ? 'research'
+      : 'instant'
+  );
 
   const abortRef = useRef<AbortController | null>(null);
   const justCreatedConvIdRef = useRef<string | null>(null);
@@ -1118,6 +1125,8 @@ export function ChatWorkspace({
         onExpandDesktopSidebar={onExpandDesktopSidebar}
         activeWorkspace={activeWorkspace}
         selectedPreset={selectedPreset}
+        selectedProfile={selectedPublicProfile}
+        showWorkspaceSelector={user.role === 'admin'}
         onOpenWorkspaceSheet={() => setWorkspaceSheetOpen(true)}
         onOpenModelSheet={() => setModelSheetOpen(true)}
         trackerOpen={trackerOpen}
@@ -1272,7 +1281,15 @@ export function ChatWorkspace({
                               {streamingMeta.preset && (
                                 <>
                                   <span aria-hidden="true">·</span>
-                                  <span className="text-[11px]">{streamingMeta.preset}</span>
+                                  <span className="text-[11px]">
+                                    {selectedPublicProfile === 'developer'
+                                      ? 'Zapp Developer'
+                                      : streamingMeta.preset === 'zapp-reason'
+                                      ? 'Zapp Advanced'
+                                      : streamingMeta.preset === 'zapp-research'
+                                      ? 'Zapp Research'
+                                      : 'Zapp Instant'}
+                                  </span>
                                 </>
                               )}
                               {streamingMeta.searchActive && (
@@ -1312,7 +1329,7 @@ export function ChatWorkspace({
                           )}
                         </div>
 
-                        {(() => {
+                        {user.role === 'admin' && (() => {
                           const runForTurn = isActiveStreamMsg ? streamingRun : msg.orchestration_run;
                           if (!runForTurn) return null;
                           return <AgentProgressPanel run={runForTurn} isStreaming={isActiveStreamMsg} />;
@@ -1323,8 +1340,10 @@ export function ChatWorkspace({
                             <span>
                               {streamingMeta?.searchActive
                                 ? 'Searching verified sources and building response'
-                                : streamingRun?.steps.find((s) => s.status === 'in_progress')?.label ||
-                                  'Thinking and structuring response'}
+                                : user.role === 'admin'
+                                ? streamingRun?.steps.find((s) => s.status === 'in_progress')?.label ||
+                                  'Thinking and structuring response'
+                                : 'Thinking and structuring response'}
                             </span>
                             <span
                               aria-hidden="true"
@@ -1644,24 +1663,40 @@ export function ChatWorkspace({
       />
     </div>
 
-    <WorkspaceSheet
-      open={workspaceSheetOpen}
-      onClose={() => setWorkspaceSheetOpen(false)}
-      workspaces={workspaces}
-      agents={agents}
-      activeWorkspaceId={selectedWorkspaceId}
-      activeMode={selectedOrchestrationMode}
-      onSelectWorkspace={onChangeWorkspace}
-      onSelectMode={onChangeOrchestrationMode}
-      onWorkspacesChanged={onRefreshWorkspaces}
-    />
+    {user.role === 'admin' && (
+      <WorkspaceSheet
+        open={workspaceSheetOpen}
+        onClose={() => setWorkspaceSheetOpen(false)}
+        workspaces={workspaces}
+        agents={agents}
+        activeWorkspaceId={selectedWorkspaceId}
+        activeMode={selectedOrchestrationMode}
+        onSelectWorkspace={onChangeWorkspace}
+        onSelectMode={onChangeOrchestrationMode}
+        onWorkspacesChanged={onRefreshWorkspaces}
+      />
+    )}
 
     <ModelSheet
       open={modelSheetOpen}
       onClose={() => setModelSheetOpen(false)}
       presets={presets}
       selectedPreset={selectedPreset}
-      onSelectPreset={handleSelectPreset}
+      selectedProfile={selectedPublicProfile}
+      onSelectPreset={(preset) => {
+        setSelectedPublicProfile(
+          preset === 'zapp-reason'
+            ? 'advanced'
+            : preset === 'zapp-research'
+            ? 'research'
+            : 'instant'
+        );
+        handleSelectPreset(preset);
+      }}
+      onSelectProfile={(profile, backingPreset) => {
+        setSelectedPublicProfile(profile);
+        handleSelectPreset(backingPreset);
+      }}
       onOpenBilling={onOpenBilling}
     />
 

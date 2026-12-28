@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { requireAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireAdmin, requireAuth, type AuthenticatedRequest } from '../auth.ts';
 import { db } from '../db.ts';
 import {
   createCustomAgent,
@@ -25,7 +25,7 @@ export function createOrchestrationRouter(
   const router = Router();
 
   // List preset + user custom workspaces alongside enabled specialist agents
-  router.get('/workspaces', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.get('/workspaces', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const userId = req.user!.id;
     const workspaces = listWorkspacesForUser(userId);
     const agents = listAgentsForUser(userId, req.query.includeDisabled === '1');
@@ -37,7 +37,7 @@ export function createOrchestrationRouter(
   });
 
   // Create custom workspace
-  router.post('/workspaces', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.post('/workspaces', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     if (!checkRateLimit(`workspace-write:${user.id}`, 30, 60 * 1000)) {
       res.status(429).json({ error: 'Rate limit exceeded for workspace updates.' });
@@ -63,7 +63,7 @@ export function createOrchestrationRouter(
   });
 
   // Duplicate any accessible preset or custom workspace
-  router.post('/workspaces/:id/duplicate', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.post('/workspaces/:id/duplicate', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     if (!checkRateLimit(`workspace-write:${user.id}`, 30, 60 * 1000)) {
       res.status(429).json({ error: 'Rate limit exceeded for workspace updates.' });
@@ -80,7 +80,7 @@ export function createOrchestrationRouter(
   });
 
   // Edit user custom workspace (system presets require admin role)
-  router.patch('/workspaces/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.patch('/workspaces/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     if (!checkRateLimit(`workspace-write:${user.id}`, 40, 60 * 1000)) {
       res.status(429).json({ error: 'Rate limit exceeded for workspace updates.' });
@@ -107,7 +107,7 @@ export function createOrchestrationRouter(
   });
 
   // Delete user custom workspace
-  router.delete('/workspaces/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.delete('/workspaces/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     try {
       const deleted = deleteWorkspaceForUser(user.id, req.params.id);
@@ -124,13 +124,13 @@ export function createOrchestrationRouter(
   });
 
   // List agents visible to current user
-  router.get('/agents', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.get('/agents', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const agents = listAgentsForUser(req.user!.id, req.query.includeDisabled === '1');
     res.json({ agents, tools: ALL_WORKSPACE_TOOLS });
   });
 
   // Create custom specialist agent
-  router.post('/agents', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.post('/agents', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     if (!checkRateLimit(`agent-write:${user.id}`, 20, 60 * 1000)) {
       res.status(429).json({ error: 'Rate limit exceeded for agent creation.' });
@@ -146,7 +146,7 @@ export function createOrchestrationRouter(
   });
 
   // Update custom specialist agent (or system agent if admin)
-  router.patch('/agents/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.patch('/agents/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     try {
       const patch = (req.body || {}) as Parameters<typeof updateCustomAgent>[2];
@@ -160,7 +160,7 @@ export function createOrchestrationRouter(
   });
 
   // Inspect single orchestration run strictly owned by authenticated user
-  router.get('/orchestration/runs/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.get('/orchestration/runs/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const snapshot = getOrchestrationRunSnapshot(req.user!.id, req.params.id);
     if (!snapshot) {
       res.status(404).json({ error: 'Orchestration run not found.' });
@@ -170,7 +170,7 @@ export function createOrchestrationRouter(
   });
 
   // List orchestration runs inside a user-owned conversation
-  router.get('/conversations/:id/runs', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.get('/conversations/:id/runs', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const conv = db
       .prepare(`SELECT id, workspace_id, orchestration_mode FROM conversations WHERE id = ? AND user_id = ?`)
       .get(req.params.id, req.user!.id) as
@@ -190,7 +190,7 @@ export function createOrchestrationRouter(
   });
 
   // Per-user orchestration usage summary
-  router.get('/orchestration/usage', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.get('/orchestration/usage', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const userId = req.user!.id;
     const summaryRow = db
       .prepare(`

@@ -1,0 +1,11 @@
+# Zapp AI — Core Scientific & Mathematical Python Dependencies (CPU-only, pinned)
+# Target runtime: Python 3.11+ on Linux x86_64 / arm64 (lightweight tier for 2 vCPU / 4 GB RAM hosts)
+# Note: quant_core/risk_execution_engine.py uses Python stdlib only.
+# Large deep-learning frameworks (PyTorch, TensorFlow, JAX CPU) are separated into requirements-ml-cpu.txt
+# so memory-constrained hosts do not OOM during routine builds.
+
+sympy==1.13.3
+numpy==2.1.3
+scipy==1.14.1
+pandas==2.2.3
+scikit-learn==1.5.2

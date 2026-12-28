@@ -3,6 +3,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        DEPLOY_COMMIT_SHA: ${DEPLOY_COMMIT_SHA:-local}
+        DEPLOY_VERSION: ${DEPLOY_VERSION:-0.0.0}
+        DEPLOY_TIMESTAMP: ${DEPLOY_TIMESTAMP:-}
     image: zapp-ai:latest
     container_name: zapp-ai
     restart: unless-stopped
@@ -100,17 +104,28 @@ services:
       MICROSOFT_TENANT_ID: ${MICROSOFT_TENANT_ID:-common}
       ASANA_CLIENT_ID: ${ASANA_CLIENT_ID:-}
       ASANA_CLIENT_SECRET: ${ASANA_CLIENT_SECRET:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      NVD_API_KEY: ${NVD_API_KEY:-}
+      SEMANTIC_SCHOLAR_API_KEY: ${SEMANTIC_SCHOLAR_API_KEY:-}
+      OPENALEX_EMAIL: ${OPENALEX_EMAIL:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      STACKEXCHANGE_KEY: ${STACKEXCHANGE_KEY:-}
+      DEPLOY_COMMIT_SHA: ${DEPLOY_COMMIT_SHA:-local}
+      DEPLOY_VERSION: ${DEPLOY_VERSION:-0.0.0}
+      DEPLOY_TIMESTAMP: ${DEPLOY_TIMESTAMP:-}
+      DEPLOY_ENVIRONMENT: ${DEPLOY_ENVIRONMENT:-production}
+      DEPLOY_TARGET_SERVICE: ${DEPLOY_TARGET_SERVICE:-aws-lightsail-ec2-compose}
     volumes:
       - zapp_data:/app/data
       - sandbox_sock:/sandbox-sock
     depends_on:
       - sandbox-worker
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 20s
 
   sandbox-worker:
     build:

@@ -751,12 +751,12 @@ describe('Independent Production Readiness Audit Verification Suite', () => {
     const otherRunRes = await fetch(`${baseUrl}/api/orchestration/runs/${runId}`, {
       headers: { Authorization: `Bearer ${otherToken}` },
     });
-    assert.equal(otherRunRes.status, 404);
+    assert.equal(otherRunRes.status, 403);
 
     const otherConvRunsRes = await fetch(`${baseUrl}/api/conversations/${convProId}/runs`, {
       headers: { Authorization: `Bearer ${otherToken}` },
     });
-    assert.equal(otherConvRunsRes.status, 404);
+    assert.equal(otherConvRunsRes.status, 403);
 
     const noCsrfCreate = await fetch(`${baseUrl}/api/workspaces`, {
       method: 'POST',

@@ -106,7 +106,7 @@ describe('Zapp AI Multi-Agent Orchestration Platform Suite', () => {
     const now = new Date().toISOString();
     db.prepare(`
       INSERT INTO users (id, email, password_hash, full_name, role, plan_tier, preferred_language, theme_preference, memory_enabled, status, created_at)
-      VALUES (?, ?, 'hash', 'Agent Architect A', 'user', 'pro', 'en', 'dark', 1, 'active', ?)
+      VALUES (?, ?, 'hash', 'Agent Architect A', 'admin', 'pro', 'en', 'dark', 1, 'active', ?)
     `).run(userAId, `${userAId}@test.local`, now);
 
     db.prepare(`
@@ -519,7 +519,18 @@ describe('Zapp AI Multi-Agent Orchestration Platform Suite', () => {
     );
     assert.ok(events.includes('task_cancelled'));
 
-    // HTTP endpoints contract + isolation check
+    // Ordinary non-admin userB is strictly denied (403) from internal workspace & orchestration APIs
+    const nonAdminList = await fetch(`${baseUrl}/api/workspaces`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(nonAdminList.status, 403);
+
+    const nonAdminUsage = await fetch(`${baseUrl}/api/orchestration/usage`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(nonAdminUsage.status, 403);
+
+    // Admin HTTP endpoints contract + isolation check
     const listRes = await fetch(`${baseUrl}/api/workspaces`, {
       headers: { Authorization: `Bearer ${tokenA}` },
     });
@@ -545,7 +556,7 @@ describe('Zapp AI Multi-Agent Orchestration Platform Suite', () => {
     assert.equal(createRes.status, 201);
     const createdJson = (await createRes.json()) as { workspace: { id: string } };
 
-    // User B gets 403 when trying to delete User A's workspace over HTTP
+    // Ordinary user B gets 403 when trying to delete admin A's workspace over HTTP
     const forbiddenDel = await fetch(`${baseUrl}/api/workspaces/${createdJson.workspace.id}`, {
       method: 'DELETE',
       headers: {
@@ -555,7 +566,7 @@ describe('Zapp AI Multi-Agent Orchestration Platform Suite', () => {
     });
     assert.equal(forbiddenDel.status, 403);
 
-    // User A deletes cleanly
+    // Admin A deletes cleanly
     const cleanDel = await fetch(`${baseUrl}/api/workspaces/${createdJson.workspace.id}`, {
       method: 'DELETE',
       headers: {
@@ -565,7 +576,7 @@ describe('Zapp AI Multi-Agent Orchestration Platform Suite', () => {
     });
     assert.equal(cleanDel.status, 200);
 
-    // Usage endpoint returns real numbers
+    // Usage endpoint returns real numbers for admin
     const usageRes = await fetch(`${baseUrl}/api/orchestration/usage`, {
       headers: { Authorization: `Bearer ${tokenA}` },
     });

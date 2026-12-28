@@ -1291,7 +1291,624 @@ function initDatabaseInner(): void {
     CREATE INDEX IF NOT EXISTS idx_ws_activity_ws_user ON workspace_activity(workspace_id, user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_ws_usage_ws_user ON workspace_usage_ledger(workspace_id, user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tool_approvals_ws_task ON tool_approvals(user_id, workspace_id, workspace_task_id, created_at DESC);
+
+    -- ==================== AUTONOMOUS CORE, RISK, QUANT, SECURITY, MEMORY, QC ====================
+
+    CREATE TABLE IF NOT EXISTS risk_engine_state (
+      id TEXT PRIMARY KEY,
+      kill_switch_active INTEGER NOT NULL DEFAULT 0,
+      kill_switch_reason TEXT NOT NULL DEFAULT '',
+      kill_switch_updated_by TEXT,
+      kill_switch_updated_at TEXT,
+      policy_json TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS risk_accounts (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      cash_balance_usd REAL NOT NULL DEFAULT 100000,
+      account_equity_usd REAL NOT NULL DEFAULT 100000,
+      peak_equity_usd REAL NOT NULL DEFAULT 100000,
+      daily_date TEXT NOT NULL,
+      daily_start_equity_usd REAL NOT NULL DEFAULT 100000,
+      daily_realized_pnl_usd REAL NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS risk_orders_ledger (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      symbol TEXT NOT NULL,
+      asset_class TEXT NOT NULL CHECK (asset_class IN ('stock', 'crypto', 'etf', 'other')),
+      side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+      order_type TEXT NOT NULL CHECK (order_type IN ('market', 'limit')),
+      quantity REAL NOT NULL,
+      limit_price REAL,
+      market_price REAL NOT NULL,
+      filled_qty REAL NOT NULL DEFAULT 0,
+      avg_fill_price REAL,
+      notional_usd REAL NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('rejected', 'pending', 'partially_filled', 'filled', 'timed_out', 'cancelled')),
+      rejection_reasons_json TEXT NOT NULL DEFAULT '[]',
+      risk_snapshot_json TEXT NOT NULL DEFAULT '{}',
+      broker_reconciliation_status TEXT NOT NULL DEFAULT 'unreconciled' CHECK (broker_reconciliation_status IN ('unreconciled', 'matched', 'mismatched', 'pending_fill')),
+      execution_mode TEXT NOT NULL DEFAULT 'paper' CHECK (execution_mode IN ('paper')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS risk_positions (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      symbol TEXT NOT NULL,
+      asset_class TEXT NOT NULL CHECK (asset_class IN ('stock', 'crypto', 'etf', 'other')),
+      quantity REAL NOT NULL DEFAULT 0,
+      avg_entry_price REAL NOT NULL DEFAULT 0,
+      market_price REAL NOT NULL DEFAULT 0,
+      market_value_usd REAL NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, symbol)
+    );
+
+    CREATE TABLE IF NOT EXISTS risk_audit_log (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      event_type TEXT NOT NULL,
+      order_id TEXT,
+      decision TEXT NOT NULL,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'admin', 'agent', 'system')),
+      actor_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS quant_backtests (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      asset_class TEXT NOT NULL CHECK (asset_class IN ('stock', 'crypto', 'etf', 'other')),
+      symbols_json TEXT NOT NULL DEFAULT '[]',
+      strategy_name TEXT NOT NULL,
+      params_json TEXT NOT NULL DEFAULT '{}',
+      data_source_status TEXT NOT NULL CHECK (data_source_status IN ('user_supplied', 'verified_live')),
+      metrics_json TEXT NOT NULL DEFAULT '{}',
+      equity_curve_json TEXT NOT NULL DEFAULT '[]',
+      trades_json TEXT NOT NULL DEFAULT '[]',
+      walk_forward_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS security_scan_reports (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      scan_type TEXT NOT NULL,
+      target_scope TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('completed', 'partial', 'failed')),
+      summary_json TEXT NOT NULL DEFAULT '{}',
+      findings_json TEXT NOT NULL DEFAULT '[]',
+      threat_model_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS technical_memory (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      category TEXT NOT NULL CHECK (category IN (
+        'architecture', 'implementation', 'decision', 'bug', 'solution',
+        'test_result', 'model_performance', 'research', 'improvement'
+      )),
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      source_ref TEXT NOT NULL DEFAULT '',
+      confidence REAL NOT NULL DEFAULT 0.8,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS improvement_proposals (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      root_cause TEXT NOT NULL,
+      evidence_json TEXT NOT NULL DEFAULT '[]',
+      proposed_diff TEXT NOT NULL DEFAULT '',
+      branch_name TEXT NOT NULL DEFAULT '',
+      benchmark_before_json TEXT NOT NULL DEFAULT '{}',
+      benchmark_after_json TEXT NOT NULL DEFAULT '{}',
+      test_results_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('proposed', 'tested', 'approved', 'rejected', 'rolled_back')),
+      version_tag TEXT NOT NULL DEFAULT '',
+      parent_version_tag TEXT NOT NULL DEFAULT '',
+      approved_by TEXT,
+      approved_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS qc_evaluations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      scores_json TEXT NOT NULL DEFAULT '{}',
+      overall_score REAL NOT NULL DEFAULT 0,
+      verdict TEXT NOT NULL CHECK (verdict IN ('pass', 'revise', 'fail')),
+      tests_executed INTEGER NOT NULL DEFAULT 0,
+      tests_passed INTEGER NOT NULL DEFAULT 0,
+      tests_failed INTEGER NOT NULL DEFAULT 0,
+      findings_json TEXT NOT NULL DEFAULT '[]',
+      reviewer_agent TEXT NOT NULL DEFAULT 'independent-qc',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_risk_orders_user_created ON risk_orders_ledger(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_risk_audit_created ON risk_audit_log(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_quant_backtests_user_created ON quant_backtests(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_security_reports_user_created ON security_scan_reports(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tech_memory_scope_cat ON technical_memory(user_id, category, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_improvements_user_status ON improvement_proposals(user_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_qc_evals_user_created ON qc_evaluations(user_id, created_at DESC);
+
+    -- ==================== AUTONOMOUS MONITORING, SELF-HEALING & SELF-CODING ====================
+
+    CREATE TABLE IF NOT EXISTS system_incidents (
+      id TEXT PRIMARY KEY,
+      fingerprint TEXT NOT NULL UNIQUE,
+      source_type TEXT NOT NULL CHECK (source_type IN (
+        'backend_exception', 'frontend_error', 'api_failure', 'slow_response',
+        'db_failure', 'provider_failure', 'integration_failure', 'resource_pressure',
+        'scheduled_task', 'test_failure', 'security_vulnerability'
+      )),
+      severity TEXT NOT NULL CHECK (severity IN ('info', 'low', 'medium', 'high', 'critical')),
+      component TEXT NOT NULL,
+      error_message TEXT NOT NULL,
+      stack_trace TEXT NOT NULL DEFAULT '',
+      root_cause TEXT NOT NULL DEFAULT '',
+      recommended_action TEXT NOT NULL DEFAULT '',
+      resolution_status TEXT NOT NULL DEFAULT 'open' CHECK (resolution_status IN (
+        'open', 'investigating', 'self_healed', 'pr_ready', 'resolved', 'dismissed'
+      )),
+      occurrences INTEGER NOT NULL DEFAULT 1,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS system_telemetry_samples (
+      id TEXT PRIMARY KEY,
+      memory_rss_mb REAL NOT NULL,
+      memory_heap_used_mb REAL NOT NULL,
+      memory_heap_total_mb REAL NOT NULL,
+      cpu_load_1m REAL NOT NULL,
+      cpu_count INTEGER NOT NULL,
+      event_loop_lag_ms REAL NOT NULL,
+      api_requests_window INTEGER NOT NULL DEFAULT 0,
+      api_errors_window INTEGER NOT NULL DEFAULT 0,
+      api_slow_window INTEGER NOT NULL DEFAULT 0,
+      avg_response_ms REAL NOT NULL DEFAULT 0,
+      db_healthy INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS self_healing_actions (
+      id TEXT PRIMARY KEY,
+      incident_id TEXT REFERENCES system_incidents(id) ON DELETE SET NULL,
+      action_type TEXT NOT NULL,
+      target TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'skipped')),
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS dev_loop_runs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      incident_id TEXT REFERENCES system_incidents(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN (
+        'queued', 'planning', 'patching', 'testing', 'qa_review',
+        'pr_ready', 'approved', 'rejected', 'rolled_back', 'failed'
+      )),
+      sandbox_path TEXT NOT NULL DEFAULT '',
+      git_branch TEXT NOT NULL DEFAULT '',
+      git_base_commit TEXT NOT NULL DEFAULT '',
+      git_commit_sha TEXT NOT NULL DEFAULT '',
+      version_tag TEXT NOT NULL DEFAULT '',
+      parent_version_tag TEXT NOT NULL DEFAULT '',
+      changed_files_json TEXT NOT NULL DEFAULT '[]',
+      diff_patch TEXT NOT NULL DEFAULT '',
+      implementation_plan TEXT NOT NULL DEFAULT '',
+      test_results_json TEXT NOT NULL DEFAULT '{}',
+      qa_verification_json TEXT NOT NULL DEFAULT '{}',
+      benchmark_json TEXT NOT NULL DEFAULT '{}',
+      pr_url TEXT NOT NULL DEFAULT '',
+      pr_number INTEGER,
+      pr_status TEXT NOT NULL DEFAULT 'local_only',
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      max_retries INTEGER NOT NULL DEFAULT 2,
+      error_summary TEXT NOT NULL DEFAULT '',
+      approved_by TEXT,
+      approved_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS rollback_policies (
+      id TEXT PRIMARY KEY,
+      auto_rollback_enabled INTEGER NOT NULL DEFAULT 0,
+      max_error_rate_pct REAL NOT NULL DEFAULT 10,
+      max_avg_latency_ms REAL NOT NULL DEFAULT 2500,
+      updated_by TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_incidents_status_seen ON system_incidents(resolution_status, last_seen_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_telemetry_created ON system_telemetry_samples(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_healing_actions_created ON self_healing_actions(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_dev_loop_user_created ON dev_loop_runs(user_id, created_at DESC);
+
+    -- ==================== ZAPP COLLECTIVE INTELLIGENCE (ZCI) ====================
+
+    CREATE TABLE IF NOT EXISTS zci_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+      message_id TEXT,
+      question TEXT NOT NULL,
+      task_type TEXT NOT NULL CHECK (task_type IN ('coding', 'research', 'mathematics', 'business', 'creative', 'general')),
+      mode TEXT NOT NULL CHECK (mode IN ('full_collective', 'balanced', 'fast', 'deep_research')),
+      status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'partial', 'failed', 'cancelled')),
+      rounds_completed INTEGER NOT NULL DEFAULT 0,
+      max_rounds INTEGER NOT NULL DEFAULT 3,
+      participating_providers_json TEXT NOT NULL DEFAULT '[]',
+      unavailable_providers_json TEXT NOT NULL DEFAULT '[]',
+      round1_answers_json TEXT NOT NULL DEFAULT '[]',
+      round2_critiques_json TEXT NOT NULL DEFAULT '[]',
+      round3_revisions_json TEXT NOT NULL DEFAULT '[]',
+      judge_result_json TEXT NOT NULL DEFAULT '{}',
+      synthesis_strategy TEXT NOT NULL DEFAULT 'combined_synthesis',
+      final_answer TEXT NOT NULL DEFAULT '',
+      confidence_score REAL NOT NULL DEFAULT 0,
+      disagreement_level TEXT NOT NULL DEFAULT 'low' CHECK (disagreement_level IN ('low', 'medium', 'high')),
+      contradictions_json TEXT NOT NULL DEFAULT '[]',
+      verified_findings_json TEXT NOT NULL DEFAULT '[]',
+      total_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      total_completion_tokens INTEGER NOT NULL DEFAULT 0,
+      total_cost_usd REAL NOT NULL DEFAULT 0,
+      total_latency_ms INTEGER NOT NULL DEFAULT 0,
+      budget_usd REAL NOT NULL DEFAULT 0.5,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zci_provider_performance (
+      provider_id TEXT NOT NULL,
+      task_type TEXT NOT NULL,
+      total_runs INTEGER NOT NULL DEFAULT 0,
+      successful_runs INTEGER NOT NULL DEFAULT 0,
+      failed_runs INTEGER NOT NULL DEFAULT 0,
+      judge_score_sum REAL NOT NULL DEFAULT 0,
+      latency_ms_sum INTEGER NOT NULL DEFAULT 0,
+      cost_usd_sum REAL NOT NULL DEFAULT 0,
+      win_count INTEGER NOT NULL DEFAULT 0,
+      hallucination_flags INTEGER NOT NULL DEFAULT 0,
+      user_thumbs_up INTEGER NOT NULL DEFAULT 0,
+      user_thumbs_down INTEGER NOT NULL DEFAULT 0,
+      learned_weight REAL NOT NULL DEFAULT 1.0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (provider_id, task_type)
+    );
+
+    CREATE TABLE IF NOT EXISTS zci_experiments (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      hypothesis TEXT NOT NULL,
+      config_before_json TEXT NOT NULL DEFAULT '{}',
+      config_after_json TEXT NOT NULL DEFAULT '{}',
+      benchmark_before_json TEXT NOT NULL DEFAULT '{}',
+      benchmark_after_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('proposed', 'benchmarked', 'approved', 'rejected')),
+      approved_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zci_feedback (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES zci_sessions(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      rating INTEGER NOT NULL CHECK (rating IN (-1, 1)),
+      comment TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      UNIQUE (session_id, user_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_zci_sessions_user_created ON zci_sessions(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zci_perf_task ON zci_provider_performance(task_type, learned_weight DESC);
+    CREATE INDEX IF NOT EXISTS idx_zci_experiments_status ON zci_experiments(status, updated_at DESC);
+
+    -- ==================== ZAPP INTELLIGENCE & MCY OWNER MODE ====================
+
+    CREATE TABLE IF NOT EXISTS zapp_decision_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      conversation_id TEXT,
+      message_preview TEXT NOT NULL DEFAULT '',
+      primary_mode TEXT NOT NULL CHECK (primary_mode IN (
+        'friendly', 'quick_answer', 'professional', 'research', 'technical', 'collective_intelligence', 'owner_mode'
+      )),
+      combined_modes_json TEXT NOT NULL DEFAULT '[]',
+      complexity TEXT NOT NULL CHECK (complexity IN ('trivial', 'low', 'medium', 'high', 'critical')),
+      estimated_cost_tier TEXT NOT NULL CHECK (estimated_cost_tier IN ('minimal', 'low', 'moderate', 'high')),
+      requires_web_verification INTEGER NOT NULL DEFAULT 0,
+      requires_multi_model INTEGER NOT NULL DEFAULT 0,
+      owner_keyword_detected INTEGER NOT NULL DEFAULT 0,
+      owner_authorized INTEGER NOT NULL DEFAULT 0,
+      confidence REAL NOT NULL DEFAULT 0,
+      confidence_basis TEXT NOT NULL DEFAULT 'heuristic_intent',
+      rationale TEXT NOT NULL DEFAULT '',
+      signals_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zapp_calibration_outcomes (
+      id TEXT PRIMARY KEY,
+      provider_id TEXT NOT NULL,
+      task_type TEXT NOT NULL,
+      evidence_type TEXT NOT NULL CHECK (evidence_type IN (
+        'verified_test', 'verified_fact', 'independent_judge', 'benchmark', 'user_feedback'
+      )),
+      is_objective INTEGER NOT NULL DEFAULT 0,
+      predicted_probability REAL NOT NULL CHECK (predicted_probability >= 0 AND predicted_probability <= 1),
+      actual_outcome INTEGER NOT NULL CHECK (actual_outcome IN (0, 1)),
+      source_ref TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      recorded_by TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zapp_audit_reports (
+      id TEXT PRIMARY KEY,
+      trigger_type TEXT NOT NULL CHECK (trigger_type IN ('owner_manual', 'scheduled', 'post_change')),
+      triggered_by TEXT,
+      status TEXT NOT NULL CHECK (status IN ('completed', 'partial', 'failed')),
+      overall_score REAL NOT NULL DEFAULT 0,
+      files_scanned INTEGER NOT NULL DEFAULT 0,
+      summary_json TEXT NOT NULL DEFAULT '{}',
+      findings_json TEXT NOT NULL DEFAULT '[]',
+      inaccessible_json TEXT NOT NULL DEFAULT '[]',
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zapp_research_index (
+      id TEXT PRIMARY KEY,
+      topic TEXT NOT NULL,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      source_url TEXT NOT NULL UNIQUE,
+      source_type TEXT NOT NULL CHECK (source_type IN (
+        'official_docs', 'github', 'academic', 'standard', 'open_source', 'technical_article', 'news_or_web'
+      )),
+      published_at TEXT NOT NULL DEFAULT '',
+      version_tag TEXT NOT NULL DEFAULT '',
+      reliability_tier TEXT NOT NULL CHECK (reliability_tier IN ('high', 'medium', 'low', 'unverified')),
+      summary TEXT NOT NULL DEFAULT '',
+      verified_by TEXT NOT NULL DEFAULT 'domain_heuristic',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zapp_owner_messages (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK (role IN ('owner', 'assistant')),
+      content TEXT NOT NULL,
+      provider_used TEXT NOT NULL DEFAULT 'system',
+      model_used TEXT NOT NULL DEFAULT '',
+      is_fallback INTEGER NOT NULL DEFAULT 0,
+      evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zkn_sources (
+      id TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL,
+      base_endpoint TEXT NOT NULL,
+      domains_json TEXT NOT NULL DEFAULT '[]',
+      source_type TEXT NOT NULL DEFAULT 'unknown',
+      default_licence_class TEXT NOT NULL DEFAULT 'unknown',
+      default_licence_id TEXT NOT NULL DEFAULT 'unknown',
+      auth_env_var TEXT,
+      auth_required INTEGER NOT NULL DEFAULT 0,
+      rate_limit_per_min INTEGER NOT NULL DEFAULT 15,
+      schedule_interval_min INTEGER NOT NULL DEFAULT 360,
+      base_trust_score INTEGER NOT NULL DEFAULT 60,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      cursor_token TEXT NOT NULL DEFAULT '',
+      etag TEXT NOT NULL DEFAULT '',
+      last_synced_at TEXT,
+      last_status TEXT NOT NULL DEFAULT 'never',
+      last_error TEXT NOT NULL DEFAULT '',
+      consecutive_errors INTEGER NOT NULL DEFAULT 0,
+      api_terms_note TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zkn_documents (
+      id TEXT PRIMARY KEY,
+      connector_id TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      title TEXT NOT NULL,
+      author_or_publisher TEXT NOT NULL DEFAULT '',
+      original_url TEXT NOT NULL UNIQUE,
+      published_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT '',
+      retrieved_at TEXT NOT NULL,
+      last_checked_at TEXT NOT NULL,
+      version_tag TEXT NOT NULL DEFAULT '',
+      superseded_by_url TEXT NOT NULL DEFAULT '',
+      source_type TEXT NOT NULL DEFAULT 'unknown',
+      trust_score INTEGER NOT NULL DEFAULT 50,
+      trust_rationale TEXT NOT NULL DEFAULT '',
+      licence_class TEXT NOT NULL DEFAULT 'unknown',
+      licence_id TEXT NOT NULL DEFAULT 'unknown',
+      reuse_policy TEXT NOT NULL DEFAULT 'metadata_and_excerpt',
+      attribution_text TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL DEFAULT '',
+      excerpt TEXT NOT NULL DEFAULT '',
+      keywords_json TEXT NOT NULL DEFAULT '[]',
+      vector_json TEXT NOT NULL DEFAULT '{}',
+      freshness_status TEXT NOT NULL DEFAULT 'unknown',
+      stale_warning TEXT NOT NULL DEFAULT '',
+      is_unverified_community INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS zkn_evidence_ledger (
+      id TEXT PRIMARY KEY,
+      topic_key TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      evidence_class TEXT NOT NULL CHECK (evidence_class IN (
+        'raw_info', 'ai_hypothesis', 'unverified_suggestion',
+        'independently_verified', 'confirmed_test', 'rejected_disproven'
+      )),
+      claim_summary TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      source_type TEXT NOT NULL DEFAULT 'unknown',
+      source_url TEXT NOT NULL DEFAULT '',
+      source_document_id TEXT REFERENCES zkn_documents(id) ON DELETE SET NULL,
+      confidence REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+      confidence_basis TEXT NOT NULL DEFAULT 'heuristic',
+      submitted_by TEXT NOT NULL DEFAULT 'system',
+      is_user_correction INTEGER NOT NULL DEFAULT 0,
+      is_ai_consensus_only INTEGER NOT NULL DEFAULT 0,
+      contradicts_id TEXT,
+      resolution_status TEXT NOT NULL DEFAULT 'active' CHECK (resolution_status IN (
+        'active', 'contested', 'superseded', 'disproven'
+      )),
+      revisit_note TEXT NOT NULL DEFAULT '',
+      verified_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zkn_experiments (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      problem_found TEXT NOT NULL,
+      how_discovered TEXT NOT NULL DEFAULT '',
+      hypothesis TEXT NOT NULL,
+      candidate_version TEXT NOT NULL,
+      parent_version TEXT NOT NULL DEFAULT 'baseline',
+      code_diff TEXT NOT NULL DEFAULT '',
+      research_refs_json TEXT NOT NULL DEFAULT '[]',
+      test_environment_json TEXT NOT NULL DEFAULT '{}',
+      dependencies_json TEXT NOT NULL DEFAULT '{}',
+      dataset_version TEXT NOT NULL DEFAULT '',
+      random_seed INTEGER,
+      test_commands_json TEXT NOT NULL DEFAULT '[]',
+      baseline_metrics_json TEXT NOT NULL DEFAULT '{}',
+      candidate_metrics_json TEXT NOT NULL DEFAULT '{}',
+      metric_deltas_json TEXT NOT NULL DEFAULT '{}',
+      test_results_json TEXT NOT NULL DEFAULT '{}',
+      security_results_json TEXT NOT NULL DEFAULT '{}',
+      math_verification_json TEXT,
+      multi_api_reviews_json TEXT NOT NULL DEFAULT '[]',
+      licensing_implications TEXT NOT NULL DEFAULT '',
+      remaining_risks_json TEXT NOT NULL DEFAULT '[]',
+      verdict TEXT NOT NULL CHECK (verdict IN (
+        'demonstrably_better', 'no_gain', 'regressed', 'insufficient_evidence'
+      )),
+      owner_status TEXT NOT NULL DEFAULT 'pending_approval' CHECK (owner_status IN (
+        'pending_approval', 'approved', 'rejected', 'rolled_back'
+      )),
+      approved_by TEXT,
+      approved_at TEXT,
+      improvement_proposal_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zkn_sync_logs (
+      id TEXT PRIMARY KEY,
+      connector_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      query_used TEXT NOT NULL DEFAULT '',
+      fetched_count INTEGER NOT NULL DEFAULT 0,
+      inserted_count INTEGER NOT NULL DEFAULT 0,
+      updated_count INTEGER NOT NULL DEFAULT 0,
+      deduplicated_count INTEGER NOT NULL DEFAULT 0,
+      skipped_licence_count INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      error TEXT NOT NULL DEFAULT '',
+      synced_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zkn_query_cache (
+      cache_key TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS zapp_schema_migrations (
+      version TEXT PRIMARY KEY,
+      description TEXT NOT NULL,
+      applied_at TEXT NOT NULL,
+      backward_compatible INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE TABLE IF NOT EXISTS zapp_deployments (
+      id TEXT PRIMARY KEY,
+      commit_sha TEXT NOT NULL,
+      version_tag TEXT NOT NULL,
+      environment TEXT NOT NULL DEFAULT 'production',
+      target_service TEXT NOT NULL DEFAULT 'aws-lightsail-ec2-compose',
+      action TEXT NOT NULL CHECK (action IN ('deploy', 'rollback', 'validation')),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'healthy', 'failed', 'rolled_back')),
+      previous_commit_sha TEXT,
+      build_status TEXT NOT NULL DEFAULT 'unknown',
+      test_summary TEXT NOT NULL DEFAULT '',
+      security_summary TEXT NOT NULL DEFAULT '',
+      health_summary_json TEXT NOT NULL DEFAULT '{}',
+      installed_node_version TEXT NOT NULL DEFAULT '',
+      python_status_json TEXT NOT NULL DEFAULT '{}',
+      notes TEXT NOT NULL DEFAULT '',
+      deployed_by TEXT NOT NULL DEFAULT 'github-actions',
+      deployed_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_zapp_decisions_created ON zapp_decision_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zapp_decisions_mode ON zapp_decision_logs(primary_mode, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zapp_calibration_prov_task ON zapp_calibration_outcomes(provider_id, task_type, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zapp_audits_created ON zapp_audit_reports(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zapp_research_cat ON zapp_research_index(category, reliability_tier, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zapp_owner_msgs_owner ON zapp_owner_messages(owner_user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zkn_docs_domain_fresh ON zkn_documents(domain, freshness_status, trust_score DESC);
+    CREATE INDEX IF NOT EXISTS idx_zkn_docs_hash ON zkn_documents(content_hash);
+    CREATE INDEX IF NOT EXISTS idx_zkn_docs_connector ON zkn_documents(connector_id, retrieved_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zkn_evidence_topic ON zkn_evidence_ledger(topic_key, evidence_class, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zkn_experiments_status ON zkn_experiments(owner_status, verdict, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zkn_sync_logs_conn ON zkn_sync_logs(connector_id, synced_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_zapp_deployments_at ON zapp_deployments(deployed_at DESC);
   `);
+
+  db.prepare(
+    `INSERT OR IGNORE INTO zapp_schema_migrations (version, description, applied_at, backward_compatible)
+     VALUES (?, ?, ?, 1)`
+  ).run(
+    '2026-12-28-zkn-cicd-v1',
+    'Idempotent Knowledge Network, deployment tracking, and schema migration tables',
+    new Date().toISOString()
+  );
 
   enforceStrictDataPermissions();
 
@@ -1891,6 +2508,44 @@ function initDatabaseInner(): void {
       maxRetries: 1,
       evaluationCriteria: ['Requirement adherence', 'Factual discipline', 'Consistency', 'Security & practicality'],
     },
+    {
+      id: 'agent-security',
+      slug: 'security-agent',
+      name: 'Cybersecurity Engineer',
+      role: 'Defensive Security & Threat Modeling',
+      description: 'Performs authorized defensive source reviews, OWASP and API security checks, secret leak detection, dependency risk triage, and STRIDE threat modeling.',
+      systemInstructions: 'Focus strictly on defensive security for authorized systems. Identify concrete vulnerabilities, rank severity objectively, propose minimal remediations, and never output exploit payloads against unauthorized targets.',
+      preferredProviderId: 'deepseek',
+      preferredModelId: 'deepseek-reasoner',
+      fallbackProviderId: 'gemini',
+      fallbackModelId: 'gemini-4-hydrogen',
+      capabilities: ['qa_audit', 'coding', 'architecture'],
+      toolPermissions: ['project_documents', 'memory_read'],
+      expectedOutputFormat: 'security_assessment',
+      maxTokens: 2000,
+      timeoutMs: 30000,
+      maxRetries: 1,
+      evaluationCriteria: ['Defensive scope', 'Actionable remediation', 'Severity accuracy', 'No false claims'],
+    },
+    {
+      id: 'agent-quant',
+      slug: 'quant-agent',
+      name: 'Quantitative Researcher',
+      role: 'Statistical Modeling & Portfolio Analysis',
+      description: 'Evaluates verified market series, technical indicators, regime signals, backtests, walk-forward tests, and portfolio risk metrics without fabricating prices.',
+      systemInstructions: 'Clearly distinguish verified market data, statistical estimates, and forward-looking hypotheses. Account for transaction costs, slippage, drawdown, and overfitting. Never fabricate prices or trading returns.',
+      preferredProviderId: 'deepseek',
+      preferredModelId: 'deepseek-reasoner',
+      fallbackProviderId: 'gemini',
+      fallbackModelId: 'gemini-4-hydrogen',
+      capabilities: ['data_analysis', 'math', 'research'],
+      toolPermissions: ['project_documents', 'memory_read', 'visual_blocks'],
+      expectedOutputFormat: 'quant_research_brief',
+      maxTokens: 2000,
+      timeoutMs: 30000,
+      maxRetries: 1,
+      evaluationCriteria: ['Mathematical rigor', 'Data provenance clarity', 'Cost & slippage awareness', 'No fabricated returns'],
+    },
   ];
 
   for (const ag of seededAgents) {
@@ -2074,6 +2729,35 @@ function initDatabaseInner(): void {
       }
     }
   }
+
+  // Seed default institutional risk policy (strict fail-closed defaults, non-destructive)
+  const defaultRiskPolicy = {
+    maxPortfolioExposurePct: 0.85,
+    maxAssetExposurePct: 0.25,
+    maxPositionSizePct: 0.15,
+    maxPositionNotionalUsd: 25000,
+    maxDrawdownPct: 0.15,
+    maxDailyLossPct: 0.05,
+    maxSlippageBps: 50,
+    minLiquidityAdvUsd: 100000,
+    maxOrderPctOfAdv: 0.05,
+    maxStaleDataSeconds: 120,
+    executionTimeoutMs: 10000,
+    allowShortSelling: false,
+    allowMargin: false,
+  };
+  db.prepare(`
+    INSERT OR IGNORE INTO risk_engine_state (
+      id, kill_switch_active, kill_switch_reason, kill_switch_updated_by, kill_switch_updated_at,
+      policy_json, version, updated_at
+    ) VALUES ('global', 0, '', NULL, NULL, ?, 1, ?)
+  `).run(JSON.stringify(defaultRiskPolicy), now);
+
+  db.prepare(`
+    INSERT OR IGNORE INTO rollback_policies (
+      id, auto_rollback_enabled, max_error_rate_pct, max_avg_latency_ms, updated_by, updated_at
+    ) VALUES ('global', 0, 10, 2500, NULL, ?)
+  `).run(now);
 }
 
 export function getSetting(key: string, fallback = ''): string {

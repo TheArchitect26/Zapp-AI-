@@ -1,44 +1,150 @@
 name: Deploy to AWS
 
 on:
-  workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: ["CI Verification"]
+    types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target deployment environment"
+        required: true
+        type: choice
+        options: [staging, production]
+        default: staging
+      action:
+        description: "Deployment action"
+        required: true
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
+      rollback_tag:
+        description: "Optional image tag for manual rollback (defaults to previous known-good)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: aws-deploy-${{ github.event.inputs.environment || 'production' }}
+  cancel-in-progress: false
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || vars.AWS_AUTO_DEPLOY == 'true'
+    # NEVER deploy unless CI Verification passed (or manual workflow_dispatch)
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && vars.AWS_AUTO_DEPLOY == 'true')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ github.event.inputs.environment || 'production' }}
+
     steps:
-      - name: Verify AWS SSH secrets
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Detect AWS deployment transport (OIDC + SSM preferred, SSH fallback)
+        id: transport
         run: |
-          if [ -z "${{ secrets.AWS_HOST }}" ] || [ -z "${{ secrets.AWS_SSH_KEY }}" ]; then
-            echo "Missing AWS_HOST or AWS_SSH_KEY GitHub Actions secrets."
-            echo "Add AWS_HOST, AWS_USER (default: ubuntu), and AWS_SSH_KEY in Settings -> Secrets and variables -> Actions."
+          if [ -n "${{ secrets.AWS_ROLE_TO_ASSUME }}" ] && [ -n "${{ secrets.AWS_EC2_INSTANCE_ID }}" ]; then
+            echo "mode=ssm_oidc" >> "$GITHUB_OUTPUT"
+            echo "Using keyless AWS OIDC + Systems Manager (SSM) transport."
+          elif [ -n "${{ secrets.AWS_HOST }}" ] && [ -n "${{ secrets.AWS_SSH_KEY }}" ]; then
+            echo "mode=ssh" >> "$GITHUB_OUTPUT"
+            echo "Using restricted SSH transport for AWS Lightsail / EC2."
+          else
+            echo "Missing AWS deployment configuration." >&2
+            echo "Preferred (keyless): set AWS_ROLE_TO_ASSUME, AWS_REGION, and AWS_EC2_INSTANCE_ID." >&2
+            echo "Legacy Lightsail/EC2 SSH: set AWS_HOST, AWS_USER (default: ubuntu), and AWS_SSH_KEY." >&2
             exit 1
           fi
 
-      - name: Deploy over SSH to AWS Lightsail / EC2
+      - name: Configure AWS credentials via GitHub OIDC (no permanent keys)
+        if: steps.transport.outputs.mode == 'ssm_oidc'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION || 'eu-west-2' }}
+
+      - name: Execute deploy or rollback via AWS Systems Manager (SSM)
+        if: steps.transport.outputs.mode == 'ssm_oidc'
+        env:
+          ACTION: ${{ github.event.inputs.action || 'deploy' }}
+          ENV_NAME: ${{ github.event.inputs.environment || 'production' }}
+          ROLLBACK_TAG: ${{ github.event.inputs.rollback_tag || '' }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          INSTANCE_ID: ${{ secrets.AWS_EC2_INSTANCE_ID }}
+          KEEP_RELEASES: ${{ vars.DEPLOY_ROLLBACK_KEEP || '5' }}
+          APP_DIR: ${{ vars.AWS_APP_DIR || '/home/ubuntu/zapp-ai' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ROLLBACK_TAG" ] && ! printf '%s' "$ROLLBACK_TAG" | grep -Eq '^[a-zA-Z0-9._-]{1,64}$'; then
+            echo "Invalid rollback_tag format." >&2
+            exit 1
+          fi
+          if ! printf '%s' "$KEEP_RELEASES" | grep -Eq '^[0-9]+$'; then
+            echo "Invalid DEPLOY_ROLLBACK_KEEP value." >&2
+            exit 1
+          fi
+          if ! printf '%s' "$DEPLOY_SHA" | grep -Eq '^[a-fA-F0-9]{7,40}$'; then
+            echo "Invalid DEPLOY_SHA value." >&2
+            exit 1
+          fi
+          if [ "$ACTION" = "rollback" ]; then
+            REMOTE_CMD="APP_DIR='${APP_DIR}'; [ -d \"\$APP_DIR\" ] || APP_DIR=\"\$HOME/zapp-ai\"; cd \"\$APP_DIR\" && bash deploy/rollback-aws.sh '${ROLLBACK_TAG}'"
+          else
+            REMOTE_CMD="APP_DIR='${APP_DIR}'; [ -d \"\$APP_DIR\" ] || APP_DIR=\"\$HOME/zapp-ai\"; cd \"\$APP_DIR\" && DEPLOY_ENVIRONMENT='${ENV_NAME}' DEPLOY_COMMIT_SHA='${DEPLOY_SHA}' DEPLOY_ROLLBACK_KEEP='${KEEP_RELEASES}' bash deploy/deploy-aws.sh"
+          fi
+          PARAMS_JSON="$(jq -cn --arg cmd "$REMOTE_CMD" '{commands: [$cmd]}')"
+          CMD_ID="$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Zapp AI ${ACTION} (${ENV_NAME}) ${DEPLOY_SHA}" \
+            --parameters "$PARAMS_JSON" \
+            --query "Command.CommandId" \
+            --output text)"
+          echo "Dispatched SSM command: $CMD_ID"
+          aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID"
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query "{Status:Status,Stdout:StandardOutputContent,Stderr:StandardErrorContent}" --output json
+
+      - name: Execute deploy or rollback over restricted SSH (Lightsail / EC2 fallback)
+        if: steps.transport.outputs.mode == 'ssh'
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          ACTION: ${{ github.event.inputs.action || 'deploy' }}
+          ENV_NAME: ${{ github.event.inputs.environment || 'production' }}
+          ROLLBACK_TAG: ${{ github.event.inputs.rollback_tag || '' }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          KEEP_RELEASES: ${{ vars.DEPLOY_ROLLBACK_KEEP || '5' }}
         with:
           host: ${{ secrets.AWS_HOST }}
           username: ${{ secrets.AWS_USER || 'ubuntu' }}
           key: ${{ secrets.AWS_SSH_KEY }}
+          envs: ACTION,ENV_NAME,ROLLBACK_TAG,DEPLOY_SHA,KEEP_RELEASES
           script: |
-            set -e
+            set -euo pipefail
             cd "$HOME/zapp-ai"
-            git pull origin main
-            docker compose up -d --build
-            docker image prune -f
-            PORT_CHECK="$(grep -E '^HOST_PORT=' .env 2>/dev/null | cut -d= -f2 | tr -d '\r' || true)"
-            PORT_CHECK="${PORT_CHECK:-3000}"
-            for i in $(seq 1 12); do
-              if curl -fsS "http://127.0.0.1:${PORT_CHECK}/healthz" >/dev/null; then
-                echo "Zapp AI health check passed on port ${PORT_CHECK}."
-                exit 0
-              fi
-              sleep 5
-            done
-            echo "Health check failed after deploy." >&2
-            docker compose logs --tail=50
-            exit 1
+            if [ "$ACTION" = "rollback" ]; then
+              bash deploy/rollback-aws.sh "$ROLLBACK_TAG"
+            else
+              DEPLOY_ENVIRONMENT="$ENV_NAME" \
+              DEPLOY_COMMIT_SHA="$DEPLOY_SHA" \
+              DEPLOY_ROLLBACK_KEEP="$KEEP_RELEASES" \
+              bash deploy/deploy-aws.sh
+            fi
+
+      - name: Report deployment summary
+        if: always()
+        run: |
+          echo "### Zapp AI AWS Deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Action: \`${{ github.event.inputs.action || 'deploy' }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Environment: \`${{ github.event.inputs.environment || 'production' }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: \`${{ github.event.workflow_run.head_sha || github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Transport: \`${{ steps.transport.outputs.mode || 'unconfigured' }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Outcome: \`${{ job.status }}\`" >> "$GITHUB_STEP_SUMMARY"
