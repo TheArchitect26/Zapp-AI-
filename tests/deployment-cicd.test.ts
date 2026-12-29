@@ -1,10 +1,11 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import express from 'express';
 import { createSession } from '../server/auth.ts';
 import {
@@ -252,6 +253,41 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
       `;
       const out = execFileSync('npx', ['tsx', '-e', script], { cwd: tmpDir, encoding: 'utf8' });
       assert.ok(out.includes('FRESH_DB_OK'), `Unexpected output: ${out}`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('safely handles concurrent multi-process initialization on a fresh DB without duplicates or SQLITE_BUSY failures', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zapp-zkn-concurrent-'));
+    const execFileAsync = promisify(execFile);
+    try {
+      const workerScript = `
+        import assert from 'node:assert/strict';
+        import { db, initDatabase } from '${process.cwd()}/server/db.ts';
+        import { listKnowledgeConnectors } from '${process.cwd()}/server/knowledge/connectors.ts';
+        import { runDeepHealthCheck } from '${process.cwd()}/server/services/deployment.ts';
+
+        initDatabase();
+        const list = listKnowledgeConnectors();
+        assert.equal(list.length, 16);
+        const health = runDeepHealthCheck();
+        assert.equal(health.ok, true);
+        assert.equal(health.checks.knowledgeNetwork.seedStatus, 'ok');
+        assert.equal(health.checks.knowledgeNetwork.connectorsRegistered, 16);
+        assert.equal(health.checks.knowledgeNetwork.connectorsSeeded, 16);
+        const cnt = db.prepare('SELECT COUNT(*) AS cnt FROM zkn_sources').get();
+        assert.equal(cnt.cnt, 16);
+        console.log('WORKER_OK');
+      `;
+      const results = await Promise.all(
+        Array.from({ length: 6 }, () =>
+          execFileAsync('npx', ['tsx', '-e', workerScript], { cwd: tmpDir, encoding: 'utf8' })
+        )
+      );
+      for (const res of results) {
+        assert.ok(res.stdout.includes('WORKER_OK'), `Worker did not complete cleanly: ${res.stdout} ${res.stderr}`);
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -18,7 +18,27 @@ if (!fs.existsSync(WORKSPACE_ARTIFACTS_DIR)) {
   fs.mkdirSync(WORKSPACE_ARTIFACTS_DIR, { recursive: true });
 }
 
-export const dbPath = path.resolve(DATA_DIR, 'zapp.db');
+function resolveDatabaseFilePath(): string {
+  const raw = process.env.DATABASE_URL?.trim();
+  if (!raw) {
+    return path.resolve(DATA_DIR, 'zapp.db');
+  }
+  if (raw.startsWith('file://')) {
+    try {
+      return path.resolve(new URL(raw).pathname);
+    } catch {
+      return path.resolve(DATA_DIR, 'zapp.db');
+    }
+  }
+  const stripped = raw.replace(/^file:/, '').trim();
+  return path.resolve(process.cwd(), stripped || path.join('data', 'zapp.db'));
+}
+
+export const dbPath = resolveDatabaseFilePath();
+const DB_PARENT_DIR = path.dirname(dbPath);
+if (!fs.existsSync(DB_PARENT_DIR)) {
+  fs.mkdirSync(DB_PARENT_DIR, { recursive: true });
+}
 export const uploadsRootDir = UPLOADS_DIR;
 export const workspaceArtifactsRootDir = WORKSPACE_ARTIFACTS_DIR;
 
