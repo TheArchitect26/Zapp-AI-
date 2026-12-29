@@ -8,4 +8,4 @@ sympy==1.13.3
 numpy==2.2.6
 scipy==1.14.1
 pandas==2.2.3
-scikit-learn==1.5.2
+scikit-learn==1.7.2
