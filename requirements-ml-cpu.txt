@@ -6,4 +6,4 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.5.1+cpu
 tensorflow-cpu==2.18.0; python_version < "3.13"
-jax[cpu]==0.4.35
+jax[cpu]==0.6.2
