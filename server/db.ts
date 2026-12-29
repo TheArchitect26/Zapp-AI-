@@ -137,16 +137,19 @@ export interface ZknSeedSummary {
 }
 
 let dbInitialized = false;
+let dbInitializing = false;
 let lastDbInitError: string | null = null;
 let lastZknSeedSummary: ZknSeedSummary | null = null;
 
 export function getDatabaseInitStatus(): {
   initialized: boolean;
+  initializing: boolean;
   lastInitError: string | null;
   zknSeed: ZknSeedSummary | null;
 } {
   return {
     initialized: dbInitialized,
+    initializing: dbInitializing,
     lastInitError: lastDbInitError,
     zknSeed: lastZknSeedSummary ? { ...lastZknSeedSummary, missingConnectorIds: [...lastZknSeedSummary.missingConnectorIds] } : null,
   };
@@ -186,29 +189,36 @@ export function seedKnowledgeConnectors(): ZknSeedSummary {
         updated_at = excluded.updated_at
     `);
 
-    withSqliteBusyRetry(() => {
-      const tx = db.transaction(() => {
-        for (const def of KNOWLEDGE_CONNECTORS) {
-          stmt.run(
-            def.id,
-            def.displayName,
-            def.baseEndpoint,
-            JSON.stringify(def.domains),
-            def.sourceType,
-            def.defaultLicenceClass,
-            def.defaultLicenceId,
-            def.authEnvVar,
-            def.authRequired ? 1 : 0,
-            def.rateLimitPerMinute,
-            def.scheduleIntervalMinutes,
-            def.baseTrustScore,
-            def.apiTermsNote,
-            now
-          );
+    withSqliteBusyRetry(
+      () => {
+        const tx = db.transaction(() => {
+          for (const def of KNOWLEDGE_CONNECTORS) {
+            stmt.run(
+              def.id,
+              def.displayName,
+              def.baseEndpoint,
+              JSON.stringify(def.domains),
+              def.sourceType,
+              def.defaultLicenceClass,
+              def.defaultLicenceId,
+              def.authEnvVar,
+              def.authRequired ? 1 : 0,
+              def.rateLimitPerMinute,
+              def.scheduleIntervalMinutes,
+              def.baseTrustScore,
+              def.apiTermsNote,
+              now
+            );
+          }
+        });
+        if (db.inTransaction) {
+          tx();
+        } else {
+          tx.immediate();
         }
-      });
-      tx();
-    });
+      },
+      { maxRetries: 12, baseDelayMs: 20, maxDelayMs: 400 }
+    );
 
     const rows = db
       .prepare('SELECT id, enabled, auth_required FROM zkn_sources')
@@ -253,10 +263,14 @@ export function seedKnowledgeConnectors(): ZknSeedSummary {
 
 export function initDatabase(): void {
   enforceStrictDataPermissions();
+  dbInitializing = true;
   try {
-    withSqliteBusyRetry(() => {
-      initDatabaseInner();
-    });
+    withSqliteBusyRetry(
+      () => {
+        initDatabaseInner();
+      },
+      { maxRetries: 14, baseDelayMs: 20, maxDelayMs: 500 }
+    );
     dbInitialized = true;
     lastDbInitError = null;
   } catch (err) {
@@ -265,6 +279,8 @@ export function initDatabase(): void {
     lastDbInitError = message;
     console.error(`[db:init] Database initialization failed (${dbPath}): ${message}`);
     throw err;
+  } finally {
+    dbInitializing = false;
   }
 }
 
@@ -1110,26 +1126,27 @@ function initDatabaseInner(): void {
     db.pragma('foreign_keys = ON');
   }
 
-  // Ensure strict 1:1 unique binding for active linked_user_id on existing databases before enforcing unique partial index
-  const dupLinkedUsers = db
-    .prepare(`SELECT linked_user_id FROM whatsapp_users WHERE linked_user_id IS NOT NULL GROUP BY linked_user_id HAVING COUNT(*) > 1`)
-    .all() as Array<{ linked_user_id: string }>;
-  if (dupLinkedUsers.length > 0) {
-    const dedupTx = db.transaction(() => {
-      for (const d of dupLinkedUsers) {
-        const keep = db
-          .prepare(`SELECT wa_id FROM whatsapp_users WHERE linked_user_id = ? ORDER BY updated_at DESC LIMIT 1`)
-          .get(d.linked_user_id) as { wa_id: string } | undefined;
-        if (keep) {
-          db.prepare(`UPDATE whatsapp_users SET linked_user_id = NULL, active_conversation_id = NULL WHERE linked_user_id = ? AND wa_id != ?`).run(
-            d.linked_user_id,
-            keep.wa_id
-          );
+  const finalizeSchemaAndSeed = db.transaction(() => {
+    // Ensure strict 1:1 unique binding for active linked_user_id on existing databases before enforcing unique partial index
+    const dupLinkedUsers = db
+      .prepare(`SELECT linked_user_id FROM whatsapp_users WHERE linked_user_id IS NOT NULL GROUP BY linked_user_id HAVING COUNT(*) > 1`)
+      .all() as Array<{ linked_user_id: string }>;
+    if (dupLinkedUsers.length > 0) {
+      const dedupTx = db.transaction(() => {
+        for (const d of dupLinkedUsers) {
+          const keep = db
+            .prepare(`SELECT wa_id FROM whatsapp_users WHERE linked_user_id = ? ORDER BY updated_at DESC LIMIT 1`)
+            .get(d.linked_user_id) as { wa_id: string } | undefined;
+          if (keep) {
+            db.prepare(`UPDATE whatsapp_users SET linked_user_id = NULL, active_conversation_id = NULL WHERE linked_user_id = ? AND wa_id != ?`).run(
+              d.linked_user_id,
+              keep.wa_id
+            );
+          }
         }
-      }
-    });
-    dedupTx.immediate();
-  }
+      });
+      dedupTx();
+    }
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_users_linked_unique
     ON whatsapp_users(linked_user_id)
@@ -3035,6 +3052,8 @@ function initDatabaseInner(): void {
       now
     );
   }
+  });
+  finalizeSchemaAndSeed.immediate();
 }
 
 export function getSetting(key: string, fallback = ''): string {

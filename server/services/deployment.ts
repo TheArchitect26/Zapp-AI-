@@ -108,15 +108,26 @@ export function runDeepHealthCheck(): DeepHealthReport {
   let dbCheck: DeepHealthReport['checks']['database'];
   const dbStart = Date.now();
   try {
-    const journalMode = String(db.pragma('journal_mode', { simple: true }) || 'unknown');
-    const quick = String(db.pragma('quick_check', { simple: true }) || 'unknown');
-    db.prepare('SELECT 1 AS ok').get();
-    dbCheck = {
-      ok: quick === 'ok',
-      journalMode,
-      integrity: quick,
-      latencyMs: Date.now() - dbStart,
-    };
+    if (!db.open) {
+      dbCheck = {
+        ok: false,
+        journalMode: 'closed',
+        integrity: 'unavailable',
+        latencyMs: Date.now() - dbStart,
+        error: 'SQLite database connection is closed or unavailable.',
+      };
+    } else {
+      const journalMode = String(db.pragma('journal_mode', { simple: true }) || 'unknown');
+      const quick = String(db.pragma('quick_check', { simple: true }) || 'unknown');
+      db.prepare('SELECT 1 AS ok').get();
+      dbCheck = {
+        ok: quick === 'ok',
+        journalMode,
+        integrity: quick,
+        latencyMs: Date.now() - dbStart,
+        ...(quick !== 'ok' ? { error: `SQLite quick_check returned: ${quick}` } : {}),
+      };
+    }
   } catch (err) {
     dbCheck = {
       ok: false,
@@ -131,53 +142,8 @@ export function runDeepHealthCheck(): DeepHealthReport {
   const initStatus = getDatabaseInitStatus();
   const registeredIds = KNOWLEDGE_CONNECTORS.map((c) => c.id);
   let zknCheck: DeepHealthReport['checks']['knowledgeNetwork'];
-  try {
-    const sourceRows = db
-      .prepare('SELECT id, enabled, auth_required, auth_env_var FROM zkn_sources ORDER BY id ASC')
-      .all() as Array<{ id: string; enabled: number; auth_required: number; auth_env_var: string | null }>;
-    const docsRow = db.prepare('SELECT COUNT(*) AS cnt FROM zkn_documents').get() as { cnt: number };
 
-    const persistedIds = new Set(sourceRows.map((r) => String(r.id)));
-    const connectorsMissing = registeredIds.filter((id) => !persistedIds.has(id));
-    const connectorsSeeded = sourceRows.length;
-    const connectorsEnabled = sourceRows.filter((r) => Boolean(r.enabled)).length;
-    const authRequiredRows = sourceRows.filter((r) => Boolean(r.auth_required));
-    const connectorsAuthRequired = authRequiredRows.length;
-    const connectorsAuthConfigured = authRequiredRows.filter(
-      (r) => Boolean(r.auth_env_var && process.env[String(r.auth_env_var)]?.trim())
-    ).length;
-
-    let seedStatus: DeepHealthReport['checks']['knowledgeNetwork']['seedStatus'];
-    let errorMsg: string | undefined;
-    if (initStatus.lastInitError || (initStatus.zknSeed && !initStatus.zknSeed.ok && connectorsMissing.length > 0)) {
-      seedStatus = 'failed';
-      errorMsg = redactSecretsInText(
-        initStatus.lastInitError || initStatus.zknSeed?.error || 'ZKN connector seed verification failed'
-      );
-    } else if (connectorsSeeded === 0) {
-      seedStatus = 'missing';
-      errorMsg = 'No ZKN connectors are seeded in zkn_sources.';
-    } else if (connectorsMissing.length > 0) {
-      seedStatus = 'partial';
-      errorMsg = `Missing ${connectorsMissing.length} registered connector(s): ${connectorsMissing.join(', ')}`;
-    } else {
-      seedStatus = 'ok';
-    }
-
-    zknCheck = {
-      ok: seedStatus === 'ok' && connectorsSeeded >= registeredIds.length && connectorsMissing.length === 0,
-      connectorsRegistered: registeredIds.length,
-      connectorsSeeded,
-      connectorsEnabled,
-      connectorsAuthRequired,
-      connectorsAuthConfigured,
-      connectorsMissing,
-      documentsIndexed: Number(docsRow?.cnt || 0),
-      seedStatus,
-      dbPath,
-      ...(errorMsg ? { error: errorMsg } : {}),
-    };
-  } catch (err) {
+  if (!dbCheck.ok) {
     zknCheck = {
       ok: false,
       connectorsRegistered: registeredIds.length,
@@ -186,11 +152,172 @@ export function runDeepHealthCheck(): DeepHealthReport {
       connectorsAuthRequired: 0,
       connectorsAuthConfigured: 0,
       connectorsMissing: registeredIds,
+      connectorsConfigErrors: [],
+      authUnconfiguredConnectors: [],
       documentsIndexed: 0,
-      seedStatus: 'failed',
+      seedStatus: 'db_unavailable',
       dbPath,
-      error: redactSecretsInText(err instanceof Error ? err.message : 'ZKN check failed'),
+      error: dbCheck.error || 'SQLite database is unavailable.',
     };
+  } else if (initStatus.initializing) {
+    zknCheck = {
+      ok: false,
+      connectorsRegistered: registeredIds.length,
+      connectorsSeeded: 0,
+      connectorsEnabled: 0,
+      connectorsAuthRequired: 0,
+      connectorsAuthConfigured: 0,
+      connectorsMissing: registeredIds,
+      connectorsConfigErrors: [],
+      authUnconfiguredConnectors: [],
+      documentsIndexed: 0,
+      seedStatus: 'initializing',
+      dbPath,
+      error: 'Knowledge Network database initialization is currently in progress.',
+    };
+  } else {
+    try {
+      const sourceRows = db
+        .prepare(
+          `SELECT id, base_endpoint, domains_json, rate_limit_per_min, schedule_interval_min,
+                  enabled, auth_required, auth_env_var
+           FROM zkn_sources
+           ORDER BY id ASC`
+        )
+        .all() as Array<{
+        id: string;
+        base_endpoint: string;
+        domains_json: string;
+        rate_limit_per_min: number;
+        schedule_interval_min: number;
+        enabled: number;
+        auth_required: number;
+        auth_env_var: string | null;
+      }>;
+      const docsRow = db.prepare('SELECT COUNT(*) AS cnt FROM zkn_documents').get() as { cnt: number };
+
+      const persistedIds = new Set(sourceRows.map((r) => String(r.id)));
+      const connectorsMissing = registeredIds.filter((id) => !persistedIds.has(id));
+      const connectorsSeeded = sourceRows.length;
+      const connectorsEnabled = sourceRows.filter((r) => Boolean(r.enabled)).length;
+      const authRequiredRows = sourceRows.filter((r) => Boolean(r.auth_required));
+      const connectorsAuthRequired = authRequiredRows.length;
+      const authUnconfiguredConnectors: string[] = [];
+      let connectorsAuthConfigured = 0;
+      const connectorsConfigErrors: string[] = [];
+
+      for (const r of sourceRows) {
+        const id = String(r.id);
+        const endpoint = String(r.base_endpoint || '').trim();
+        let validUrl = false;
+        try {
+          const parsed = new URL(endpoint);
+          validUrl = parsed.protocol === 'https:';
+        } catch {
+          validUrl = false;
+        }
+        if (!validUrl) {
+          connectorsConfigErrors.push(`${id}: invalid or non-HTTPS base_endpoint`);
+        }
+
+        let validDomains = false;
+        try {
+          const domains = JSON.parse(String(r.domains_json || '[]'));
+          validDomains = Array.isArray(domains) && domains.length > 0;
+        } catch {
+          validDomains = false;
+        }
+        if (!validDomains) {
+          connectorsConfigErrors.push(`${id}: invalid or empty domains_json`);
+        }
+
+        if (Number(r.rate_limit_per_min || 0) <= 0 || Number(r.schedule_interval_min || 0) <= 0) {
+          connectorsConfigErrors.push(`${id}: rate_limit_per_min and schedule_interval_min must be positive`);
+        }
+
+        if (Boolean(r.auth_required)) {
+          const envName = String(r.auth_env_var || '').trim();
+          if (!envName) {
+            connectorsConfigErrors.push(`${id}: auth_required enabled but auth_env_var is empty`);
+            authUnconfiguredConnectors.push(id);
+          } else {
+            const rawVal = process.env[envName]?.trim() || '';
+            if (!rawVal) {
+              authUnconfiguredConnectors.push(id);
+            } else if (/^(MY_|REPLACE_|your_)/i.test(rawVal)) {
+              connectorsConfigErrors.push(`${id}: ${envName} contains an unreplaced placeholder value`);
+              authUnconfiguredConnectors.push(id);
+            } else {
+              connectorsAuthConfigured += 1;
+            }
+          }
+        }
+      }
+
+      let seedStatus: DeepHealthReport['checks']['knowledgeNetwork']['seedStatus'];
+      let errorMsg: string | undefined;
+      if (initStatus.lastInitError || (initStatus.zknSeed && !initStatus.zknSeed.ok && connectorsMissing.length > 0)) {
+        seedStatus = 'failed';
+        errorMsg = redactSecretsInText(
+          initStatus.lastInitError || initStatus.zknSeed?.error || 'ZKN connector seed verification failed'
+        );
+      } else if (!initStatus.initialized && connectorsSeeded === 0) {
+        seedStatus = 'initializing';
+        errorMsg = 'Knowledge Network database initialization has not completed yet.';
+      } else if (connectorsSeeded === 0) {
+        seedStatus = 'missing';
+        errorMsg = 'No ZKN connectors are seeded in zkn_sources.';
+      } else if (connectorsMissing.length > 0) {
+        seedStatus = 'partial';
+        errorMsg = `Missing ${connectorsMissing.length} registered connector(s): ${connectorsMissing.join(', ')}`;
+      } else if (connectorsConfigErrors.length > 0) {
+        seedStatus = 'config_error';
+        errorMsg = `Connector configuration error(s): ${connectorsConfigErrors.join('; ')}`;
+      } else {
+        seedStatus = 'ok';
+      }
+
+      zknCheck = {
+        ok:
+          seedStatus === 'ok' &&
+          connectorsSeeded >= registeredIds.length &&
+          connectorsMissing.length === 0 &&
+          connectorsConfigErrors.length === 0,
+        connectorsRegistered: registeredIds.length,
+        connectorsSeeded,
+        connectorsEnabled,
+        connectorsAuthRequired,
+        connectorsAuthConfigured,
+        connectorsMissing,
+        connectorsConfigErrors,
+        authUnconfiguredConnectors,
+        documentsIndexed: Number(docsRow?.cnt || 0),
+        seedStatus,
+        dbPath,
+        ...(errorMsg ? { error: errorMsg } : {}),
+      };
+    } catch (err) {
+      const msg = redactSecretsInText(err instanceof Error ? err.message : 'ZKN check failed');
+      const notInitializedYet =
+        !initStatus.initialized && !initStatus.lastInitError && /no such table:\s*zkn_sources/i.test(msg);
+      zknCheck = {
+        ok: false,
+        connectorsRegistered: registeredIds.length,
+        connectorsSeeded: 0,
+        connectorsEnabled: 0,
+        connectorsAuthRequired: 0,
+        connectorsAuthConfigured: 0,
+        connectorsMissing: registeredIds,
+        connectorsConfigErrors: [],
+        authUnconfiguredConnectors: [],
+        documentsIndexed: 0,
+        seedStatus: notInitializedYet ? 'initializing' : 'failed',
+        dbPath,
+        error: notInitializedYet
+          ? 'Knowledge Network schema initialization has not completed yet.'
+          : msg,
+      };
+    }
   }
 
   // 3. Central Algorithm readiness
@@ -202,16 +329,28 @@ export function runDeepHealthCheck(): DeepHealthReport {
   };
 
   // 4. AI Providers readiness
-  const catalog = getProviderCatalog();
-  const configuredCount = catalog.filter((p) => p.configured).length;
-  const enabledCount = catalog.filter((p) => p.configured && p.is_enabled).length;
-  const healthyCount = catalog.filter((p) => p.configured && p.is_enabled && isProviderHealthy(p.id)).length;
-  const aiCheck = {
-    ok: configuredCount > 0,
-    configuredCount,
-    enabledCount,
-    healthyCount,
+  let aiCheck = {
+    ok: false,
+    configuredCount: 0,
+    enabledCount: 0,
+    healthyCount: 0,
   };
+  if (dbCheck.ok && db.open) {
+    try {
+      const catalog = getProviderCatalog();
+      const configuredCount = catalog.filter((p) => p.configured).length;
+      const enabledCount = catalog.filter((p) => p.configured && p.is_enabled).length;
+      const healthyCount = catalog.filter((p) => p.configured && p.is_enabled && isProviderHealthy(p.id)).length;
+      aiCheck = {
+        ok: configuredCount > 0,
+        configuredCount,
+        enabledCount,
+        healthyCount,
+      };
+    } catch {
+      // Tables may not exist yet during early initialization; report safely without crashing /readyz
+    }
+  }
 
   // 5. Persistent storage & backup directory
   let storageCheck: DeepHealthReport['checks']['storage'];
@@ -220,11 +359,13 @@ export function runDeepHealthCheck(): DeepHealthReport {
     fs.mkdirSync(dataDir, { recursive: true });
     fs.accessSync(dataDir, fs.constants.W_OK);
     let backupsCount = 0;
-    try {
-      const bkp = db.prepare('SELECT COUNT(*) AS cnt FROM backup_records').get() as { cnt: number };
-      backupsCount = Number(bkp?.cnt || 0);
-    } catch {
-      backupsCount = 0;
+    if (dbCheck.ok && db.open) {
+      try {
+        const bkp = db.prepare('SELECT COUNT(*) AS cnt FROM backup_records').get() as { cnt: number };
+        backupsCount = Number(bkp?.cnt || 0);
+      } catch {
+        backupsCount = 0;
+      }
     }
     storageCheck = {
       ok: true,

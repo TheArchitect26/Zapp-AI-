@@ -257,7 +257,7 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
     }
   });
 
-  it('returns HTTP 503 on /readyz and /api/health when ZKN seed data is missing or failed', async () => {
+  it('distinguishes initializing, healthy, config_error, missing, failed, and db_unavailable readiness states accurately', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zapp-zkn-fail-'));
     try {
       const script = `
@@ -265,16 +265,53 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
         import express from '${process.cwd()}/node_modules/express/index.js';
         import { db, initDatabase, seedKnowledgeConnectors } from '${process.cwd()}/server/db.ts';
         import { healthCheckMiddleware } from '${process.cwd()}/server/health.ts';
+        import { runDeepHealthCheck } from '${process.cwd()}/server/services/deployment.ts';
 
         (async () => {
-          initDatabase();
           const app = express();
           app.use(healthCheckMiddleware);
           const srv = app.listen(0);
           await new Promise((r) => srv.once('listening', r));
           const port = srv.address().port;
 
-          // Wipe zkn_sources to simulate missing seed
+          // 1. Before initDatabase() finishes on a fresh DB -> initializing (503)
+          const preRes = await fetch('http://127.0.0.1:' + port + '/readyz');
+          assert.equal(preRes.status, 503);
+          const preBody = await preRes.json();
+          assert.equal(preBody.ok, false);
+          assert.equal(preBody.checks.knowledgeNetwork.seedStatus, 'initializing');
+
+          // 2. Initialize DB cleanly -> ok (200, 16/16 seeded)
+          initDatabase();
+          const okRes = await fetch('http://127.0.0.1:' + port + '/readyz');
+          assert.equal(okRes.status, 200);
+          const okBody = await okRes.json();
+          assert.equal(okBody.ok, true);
+          assert.equal(okBody.checks.knowledgeNetwork.seedStatus, 'ok');
+          assert.equal(okBody.checks.knowledgeNetwork.connectorsSeeded, 16);
+          assert.equal(okBody.checks.knowledgeNetwork.configErrorsCount, 0);
+
+          // 3. Genuine connector configuration error (invalid non-HTTPS endpoint + unreplaced placeholder secret)
+          const prevGh = process.env.GITHUB_TOKEN;
+          process.env.GITHUB_TOKEN = 'MY_GITHUB_TOKEN';
+          db.prepare("UPDATE zkn_sources SET base_endpoint = 'http://insecure.local' WHERE id = 'arxiv'").run();
+          const cfgReport = runDeepHealthCheck();
+          assert.equal(cfgReport.ok, false);
+          assert.equal(cfgReport.checks.knowledgeNetwork.seedStatus, 'config_error');
+          assert.ok((cfgReport.checks.knowledgeNetwork.connectorsConfigErrors || []).length >= 2);
+
+          const cfgRes = await fetch('http://127.0.0.1:' + port + '/readyz');
+          assert.equal(cfgRes.status, 503);
+          const cfgBody = await cfgRes.json();
+          assert.equal(cfgBody.ok, false);
+          assert.equal(cfgBody.checks.knowledgeNetwork.seedStatus, 'config_error');
+          assert.ok(cfgBody.checks.knowledgeNetwork.configErrorsCount >= 2);
+
+          if (prevGh === undefined) delete process.env.GITHUB_TOKEN;
+          else process.env.GITHUB_TOKEN = prevGh;
+          seedKnowledgeConnectors();
+
+          // 4. Wipe zkn_sources -> missing (503)
           db.prepare('DELETE FROM zkn_sources').run();
           for (const ep of ['/readyz', '/api/health']) {
             const res = await fetch('http://127.0.0.1:' + port + ep);
@@ -291,7 +328,7 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
           const live = await fetch('http://127.0.0.1:' + port + '/healthz');
           assert.equal(live.status, 200);
 
-          // Simulate failed seed (dropped table) -> seed throws and logs clearly
+          // 5. Dropped table / failed seed -> seed throws and reports failed (503)
           db.exec('DROP TABLE zkn_sources');
           let threw = false;
           try {
@@ -306,6 +343,15 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
           const failedBody = await failedReady.json();
           assert.equal(failedBody.ok, false);
           assert.equal(failedBody.checks.knowledgeNetwork.seedStatus, 'failed');
+
+          // 6. Database closed / unavailable -> db_unavailable (503)
+          db.close();
+          const downReady = await fetch('http://127.0.0.1:' + port + '/readyz');
+          assert.equal(downReady.status, 503);
+          const downBody = await downReady.json();
+          assert.equal(downBody.ok, false);
+          assert.equal(downBody.checks.database.ok, false);
+          assert.equal(downBody.checks.knowledgeNetwork.seedStatus, 'db_unavailable');
 
           await new Promise((r) => srv.close(r));
           console.log('SEED_FAIL_503_OK');

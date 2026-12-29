@@ -36,8 +36,10 @@ export interface DeepHealthReport {
       connectorsAuthRequired: number;
       connectorsAuthConfigured: number;
       connectorsMissing: string[];
+      connectorsConfigErrors?: string[];
+      authUnconfiguredConnectors?: string[];
       documentsIndexed: number;
-      seedStatus: 'ok' | 'missing' | 'partial' | 'failed';
+      seedStatus: 'ok' | 'initializing' | 'missing' | 'partial' | 'failed' | 'db_unavailable' | 'config_error';
       dbPath?: string;
       error?: string;
     };

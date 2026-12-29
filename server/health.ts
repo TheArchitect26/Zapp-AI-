@@ -56,6 +56,8 @@ export function healthCheckMiddleware(req: Request, res: Response, next: NextFun
         connectorsSeeded: report.checks.knowledgeNetwork.connectorsSeeded,
         connectorsEnabled: report.checks.knowledgeNetwork.connectorsEnabled,
         connectorsAuthRequired: report.checks.knowledgeNetwork.connectorsAuthRequired,
+        connectorsAuthConfigured: report.checks.knowledgeNetwork.connectorsAuthConfigured,
+        configErrorsCount: report.checks.knowledgeNetwork.connectorsConfigErrors?.length ?? 0,
       },
       centralAlgorithm: {
         ok: report.checks.centralAlgorithm.ok,
