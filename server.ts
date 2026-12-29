@@ -129,7 +129,15 @@ import {
 import { ZAPP_TOOLS } from './shared/tools.ts';
 
 initDatabase();
-ensureConnectorRegistrySeeded();
+const startupZknSeed = ensureConnectorRegistrySeeded();
+if (!startupZknSeed.ok) {
+  console.error(
+    `[startup] ZKN connector seeding incomplete (${startupZknSeed.seededCount}/${startupZknSeed.registeredCount}). Missing: ${startupZknSeed.missingConnectorIds.join(', ')}`
+  );
+  if (process.env.NODE_ENV === 'production') {
+    process.exit(1);
+  }
+}
 recoverInterruptedWorkspaceTasks();
 
 const app = express();

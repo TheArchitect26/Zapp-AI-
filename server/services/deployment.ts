@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isProviderHealthy } from '../ai/health.ts';
 import { getProviderCatalog } from '../ai/registry.ts';
-import { db, withSqliteBusyRetry } from '../db.ts';
+import { db, dbPath, getDatabaseInitStatus, withSqliteBusyRetry } from '../db.ts';
 import { CENTRAL_ALGORITHM_ID } from '../intelligence/central-algorithm.ts';
 import { probeScientificTools } from '../knowledge/compute-tools.ts';
 import { redactSecretsInText } from '../tools/security.ts';
+import { KNOWLEDGE_CONNECTORS } from '../../shared/zkn-connectors.ts';
 import { ZAPP_PROFILES } from '../../shared/zapp-profiles.ts';
 import type {
   DeepHealthReport,
@@ -114,22 +115,68 @@ export function runDeepHealthCheck(): DeepHealthReport {
     };
   }
 
-  // 2. Knowledge Network readiness
+  // 2. Knowledge Network readiness (reads actual persisted zkn_sources on the shared db connection)
+  const initStatus = getDatabaseInitStatus();
+  const registeredIds = KNOWLEDGE_CONNECTORS.map((c) => c.id);
   let zknCheck: DeepHealthReport['checks']['knowledgeNetwork'];
   try {
-    const sourcesRow = db.prepare('SELECT COUNT(*) AS cnt FROM zkn_sources').get() as { cnt: number };
+    const sourceRows = db
+      .prepare('SELECT id, enabled, auth_required, auth_env_var FROM zkn_sources ORDER BY id ASC')
+      .all() as Array<{ id: string; enabled: number; auth_required: number; auth_env_var: string | null }>;
     const docsRow = db.prepare('SELECT COUNT(*) AS cnt FROM zkn_documents').get() as { cnt: number };
-    const connectorsSeeded = Number(sourcesRow?.cnt || 0);
+
+    const persistedIds = new Set(sourceRows.map((r) => String(r.id)));
+    const connectorsMissing = registeredIds.filter((id) => !persistedIds.has(id));
+    const connectorsSeeded = sourceRows.length;
+    const connectorsEnabled = sourceRows.filter((r) => Boolean(r.enabled)).length;
+    const authRequiredRows = sourceRows.filter((r) => Boolean(r.auth_required));
+    const connectorsAuthRequired = authRequiredRows.length;
+    const connectorsAuthConfigured = authRequiredRows.filter(
+      (r) => Boolean(r.auth_env_var && process.env[String(r.auth_env_var)]?.trim())
+    ).length;
+
+    let seedStatus: DeepHealthReport['checks']['knowledgeNetwork']['seedStatus'];
+    let errorMsg: string | undefined;
+    if (initStatus.lastInitError || (initStatus.zknSeed && !initStatus.zknSeed.ok && connectorsMissing.length > 0)) {
+      seedStatus = 'failed';
+      errorMsg = redactSecretsInText(
+        initStatus.lastInitError || initStatus.zknSeed?.error || 'ZKN connector seed verification failed'
+      );
+    } else if (connectorsSeeded === 0) {
+      seedStatus = 'missing';
+      errorMsg = 'No ZKN connectors are seeded in zkn_sources.';
+    } else if (connectorsMissing.length > 0) {
+      seedStatus = 'partial';
+      errorMsg = `Missing ${connectorsMissing.length} registered connector(s): ${connectorsMissing.join(', ')}`;
+    } else {
+      seedStatus = 'ok';
+    }
+
     zknCheck = {
-      ok: connectorsSeeded > 0,
+      ok: seedStatus === 'ok' && connectorsSeeded >= registeredIds.length && connectorsMissing.length === 0,
+      connectorsRegistered: registeredIds.length,
       connectorsSeeded,
+      connectorsEnabled,
+      connectorsAuthRequired,
+      connectorsAuthConfigured,
+      connectorsMissing,
       documentsIndexed: Number(docsRow?.cnt || 0),
+      seedStatus,
+      dbPath,
+      ...(errorMsg ? { error: errorMsg } : {}),
     };
   } catch (err) {
     zknCheck = {
       ok: false,
+      connectorsRegistered: registeredIds.length,
       connectorsSeeded: 0,
+      connectorsEnabled: 0,
+      connectorsAuthRequired: 0,
+      connectorsAuthConfigured: 0,
+      connectorsMissing: registeredIds,
       documentsIndexed: 0,
+      seedStatus: 'failed',
+      dbPath,
       error: redactSecretsInText(err instanceof Error ? err.message : 'ZKN check failed'),
     };
   }
@@ -190,8 +237,8 @@ export function runDeepHealthCheck(): DeepHealthReport {
     memoryRssMb: Number((mem.rss / 1_048_576).toFixed(1)),
   };
 
-  const criticalOk = dbCheck.ok && centralCheck.ok && storageCheck.ok;
-  const allOk = criticalOk && zknCheck.ok && aiCheck.ok;
+  const criticalOk = !initStatus.lastInitError && dbCheck.ok && zknCheck.ok && centralCheck.ok && storageCheck.ok;
+  const allOk = criticalOk && aiCheck.ok;
 
   return {
     ok: criticalOk,

@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
+import { KNOWLEDGE_CONNECTORS } from '../shared/zkn-connectors.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
@@ -125,11 +126,146 @@ function safeAddColumn(table: string, column: string, columnDef: string): void {
   }
 }
 
+export interface ZknSeedSummary {
+  registeredCount: number;
+  seededCount: number;
+  enabledCount: number;
+  authRequiredCount: number;
+  missingConnectorIds: string[];
+  ok: boolean;
+  error?: string;
+}
+
+let dbInitialized = false;
+let lastDbInitError: string | null = null;
+let lastZknSeedSummary: ZknSeedSummary | null = null;
+
+export function getDatabaseInitStatus(): {
+  initialized: boolean;
+  lastInitError: string | null;
+  zknSeed: ZknSeedSummary | null;
+} {
+  return {
+    initialized: dbInitialized,
+    lastInitError: lastDbInitError,
+    zknSeed: lastZknSeedSummary ? { ...lastZknSeedSummary, missingConnectorIds: [...lastZknSeedSummary.missingConnectorIds] } : null,
+  };
+}
+
+/**
+ * Idempotently seeds all configured ZKN connectors from KNOWLEDGE_CONNECTORS into zkn_sources
+ * inside an atomic transaction, preserving runtime fields (enabled, cursor_token, etag, sync
+ * history, error counters) on existing rows. Verifies persisted records after commit and logs a
+ * clear diagnostic message on failure before re-throwing.
+ */
+export function seedKnowledgeConnectors(): ZknSeedSummary {
+  const registeredIds = KNOWLEDGE_CONNECTORS.map((c) => c.id);
+  const now = new Date().toISOString();
+
+  try {
+    const stmt = db.prepare(`
+      INSERT INTO zkn_sources (
+        id, display_name, base_endpoint, domains_json, source_type,
+        default_licence_class, default_licence_id, auth_env_var, auth_required,
+        rate_limit_per_min, schedule_interval_min, base_trust_score, enabled,
+        api_terms_note, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        display_name = excluded.display_name,
+        base_endpoint = excluded.base_endpoint,
+        domains_json = excluded.domains_json,
+        source_type = excluded.source_type,
+        default_licence_class = excluded.default_licence_class,
+        default_licence_id = excluded.default_licence_id,
+        auth_env_var = excluded.auth_env_var,
+        auth_required = excluded.auth_required,
+        rate_limit_per_min = excluded.rate_limit_per_min,
+        schedule_interval_min = excluded.schedule_interval_min,
+        base_trust_score = excluded.base_trust_score,
+        api_terms_note = excluded.api_terms_note,
+        updated_at = excluded.updated_at
+    `);
+
+    withSqliteBusyRetry(() => {
+      const tx = db.transaction(() => {
+        for (const def of KNOWLEDGE_CONNECTORS) {
+          stmt.run(
+            def.id,
+            def.displayName,
+            def.baseEndpoint,
+            JSON.stringify(def.domains),
+            def.sourceType,
+            def.defaultLicenceClass,
+            def.defaultLicenceId,
+            def.authEnvVar,
+            def.authRequired ? 1 : 0,
+            def.rateLimitPerMinute,
+            def.scheduleIntervalMinutes,
+            def.baseTrustScore,
+            def.apiTermsNote,
+            now
+          );
+        }
+      });
+      tx();
+    });
+
+    const rows = db
+      .prepare('SELECT id, enabled, auth_required FROM zkn_sources')
+      .all() as Array<{ id: string; enabled: number; auth_required: number }>;
+    const persistedIds = new Set(rows.map((r) => String(r.id)));
+    const missingConnectorIds = registeredIds.filter((id) => !persistedIds.has(id));
+    const ok = missingConnectorIds.length === 0 && rows.length >= registeredIds.length;
+
+    const summary: ZknSeedSummary = {
+      registeredCount: registeredIds.length,
+      seededCount: rows.length,
+      enabledCount: rows.filter((r) => Boolean(r.enabled)).length,
+      authRequiredCount: rows.filter((r) => Boolean(r.auth_required)).length,
+      missingConnectorIds,
+      ok,
+      ...(ok ? {} : { error: `Missing persisted ZKN connectors: ${missingConnectorIds.join(', ')}` }),
+    };
+    lastZknSeedSummary = summary;
+
+    if (!ok) {
+      const msg = `[db:zkn-seed] Verification failed (${rows.length}/${registeredIds.length} persisted). Missing: ${missingConnectorIds.join(', ')}`;
+      console.error(msg);
+      throw new Error(msg);
+    }
+
+    return summary;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    lastZknSeedSummary = {
+      registeredCount: registeredIds.length,
+      seededCount: 0,
+      enabledCount: 0,
+      authRequiredCount: 0,
+      missingConnectorIds: registeredIds,
+      ok: false,
+      error: message,
+    };
+    console.error(`[db:zkn-seed] Failed to seed ZKN connector registry into ${dbPath}: ${message}`);
+    throw err;
+  }
+}
+
 export function initDatabase(): void {
   enforceStrictDataPermissions();
-  withSqliteBusyRetry(() => {
-    initDatabaseInner();
-  });
+  try {
+    withSqliteBusyRetry(() => {
+      initDatabaseInner();
+    });
+    dbInitialized = true;
+    lastDbInitError = null;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    dbInitialized = false;
+    lastDbInitError = message;
+    console.error(`[db:init] Database initialization failed (${dbPath}): ${message}`);
+    throw err;
+  }
 }
 
 function initDatabaseInner(): void {
@@ -2758,6 +2894,19 @@ function initDatabaseInner(): void {
       id, auto_rollback_enabled, max_error_rate_pct, max_avg_latency_ms, updated_by, updated_at
     ) VALUES ('global', 0, 10, 2500, NULL, ?)
   `).run(now);
+
+  // Seed all configured ZKN source connectors strictly AFTER all tables and migrations finish
+  const zknSeed = seedKnowledgeConnectors();
+  if (zknSeed.ok) {
+    db.prepare(
+      `INSERT OR IGNORE INTO zapp_schema_migrations (version, description, applied_at, backward_compatible)
+       VALUES (?, ?, ?, 1)`
+    ).run(
+      '2026-12-28-zkn-connectors-seed-v1',
+      'Idempotent ZKN connector registry seeding executed during initDatabase()',
+      now
+    );
+  }
 }
 
 export function getSetting(key: string, fallback = ''): string {

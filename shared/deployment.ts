@@ -28,7 +28,19 @@ export interface DeepHealthReport {
   environment: string;
   checks: {
     database: { ok: boolean; journalMode: string; integrity: string; latencyMs: number; error?: string };
-    knowledgeNetwork: { ok: boolean; connectorsSeeded: number; documentsIndexed: number; error?: string };
+    knowledgeNetwork: {
+      ok: boolean;
+      connectorsRegistered: number;
+      connectorsSeeded: number;
+      connectorsEnabled: number;
+      connectorsAuthRequired: number;
+      connectorsAuthConfigured: number;
+      connectorsMissing: string[];
+      documentsIndexed: number;
+      seedStatus: 'ok' | 'missing' | 'partial' | 'failed';
+      dbPath?: string;
+      error?: string;
+    };
     centralAlgorithm: { ok: boolean; algorithmId: string; profilesCount: number };
     aiProviders: { ok: boolean; configuredCount: number; enabledCount: number; healthyCount: number };
     storage: { ok: boolean; dataDirWritable: boolean; backupsCount: number; error?: string };

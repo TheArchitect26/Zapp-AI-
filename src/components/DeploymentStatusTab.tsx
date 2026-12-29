@@ -129,7 +129,7 @@ export function DeploymentStatusTab() {
                 {
                   name: 'Knowledge Network',
                   ok: data.health.checks.knowledgeNetwork.ok,
-                  detail: `${data.health.checks.knowledgeNetwork.connectorsSeeded} connectors · ${data.health.checks.knowledgeNetwork.documentsIndexed} docs`,
+                  detail: `${data.health.checks.knowledgeNetwork.connectorsSeeded}/${data.health.checks.knowledgeNetwork.connectorsRegistered} seeded · ${data.health.checks.knowledgeNetwork.connectorsEnabled} enabled · ${data.health.checks.knowledgeNetwork.connectorsAuthRequired} auth-req · ${data.health.checks.knowledgeNetwork.documentsIndexed} docs`,
                 },
                 {
                   name: 'Central Zapp Algorithm',

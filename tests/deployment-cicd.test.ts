@@ -7,7 +7,13 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { createSession } from '../server/auth.ts';
-import { db } from '../server/db.ts';
+import {
+  db,
+  dbPath,
+  getDatabaseInitStatus,
+  initDatabase,
+  seedKnowledgeConnectors,
+} from '../server/db.ts';
 import { healthCheckMiddleware } from '../server/health.ts';
 import { createOwnerRouter } from '../server/routes/owner.ts';
 import {
@@ -17,6 +23,8 @@ import {
   runDeepHealthCheck,
   validateEnvironmentConfig,
 } from '../server/services/deployment.ts';
+import { KNOWLEDGE_CONNECTORS } from '../shared/zkn-connectors.ts';
+import os from 'node:os';
 
 describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
   const userId = `dep-user-${crypto.randomUUID().slice(0, 8)}`;
@@ -31,6 +39,7 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
   const noLimit = () => true;
 
   before(async () => {
+    initDatabase();
     const now = new Date().toISOString();
     const insertUser = db.prepare(`
       INSERT INTO users (id, email, password_hash, full_name, role, plan_tier, preferred_language, theme_preference, memory_enabled, status, created_at)
@@ -108,6 +117,16 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
     assert.equal(report.checks.storage.ok, true);
     assert.equal(report.checks.storage.dataDirWritable, true);
     assert.equal(report.checks.runtime.ok, true);
+    assert.equal(report.checks.knowledgeNetwork.dbPath, dbPath);
+    assert.equal(report.checks.knowledgeNetwork.seedStatus, 'ok');
+    assert.equal(report.checks.knowledgeNetwork.connectorsRegistered, KNOWLEDGE_CONNECTORS.length);
+    assert.equal(report.checks.knowledgeNetwork.connectorsSeeded, KNOWLEDGE_CONNECTORS.length);
+    assert.equal(report.checks.knowledgeNetwork.connectorsMissing.length, 0);
+    assert.equal(report.checks.knowledgeNetwork.connectorsEnabled, KNOWLEDGE_CONNECTORS.length);
+    assert.equal(
+      report.checks.knowledgeNetwork.connectorsAuthRequired,
+      KNOWLEDGE_CONNECTORS.filter((c) => c.authRequired).length
+    );
     assert.ok(report.checks.knowledgeNetwork.connectorsSeeded > 0);
     assert.equal(report.ok, true);
   });
@@ -123,11 +142,15 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
       assert.equal(res.status, 200, `${ep} should return 200 when critical subsystems are healthy`);
       const body = (await res.json()) as {
         ok: boolean;
-        checks: Record<string, unknown>;
+        checks: Record<string, Record<string, unknown>>;
       };
       assert.equal(body.ok, true);
       assert.ok(body.checks.database);
       assert.ok(body.checks.knowledgeNetwork);
+      assert.equal(body.checks.knowledgeNetwork.seedStatus, 'ok');
+      assert.equal(body.checks.knowledgeNetwork.connectorsRegistered, KNOWLEDGE_CONNECTORS.length);
+      assert.equal(body.checks.knowledgeNetwork.connectorsSeeded, KNOWLEDGE_CONNECTORS.length);
+      assert.equal(body.checks.knowledgeNetwork.dbPath, undefined, `${ep} must not leak filesystem dbPath publicly`);
       assert.ok(body.checks.centralAlgorithm);
       assert.ok(body.checks.storage);
       assert.equal(typeof body.checks.aiConfigured, 'boolean');
@@ -137,6 +160,164 @@ describe('Automated Deployment, Health Monitoring & CI/CD Suite', () => {
       const raw = JSON.stringify(body);
       assert.ok(!raw.includes('SESSION_SECRET'));
       assert.ok(!raw.includes('GEMINI_API_KEY'));
+      assert.ok(!raw.includes(dbPath));
+    }
+  });
+
+  it('seeds all 16 ZKN connectors on a fresh SQLite database after migrations, idempotently across restarts', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zapp-zkn-fresh-'));
+    try {
+      const script = `
+        import assert from 'node:assert/strict';
+        import { db, dbPath, getDatabaseInitStatus, initDatabase, seedKnowledgeConnectors } from '${process.cwd()}/server/db.ts';
+        import { ensureConnectorRegistrySeeded, listKnowledgeConnectors } from '${process.cwd()}/server/knowledge/connectors.ts';
+        import { runDeepHealthCheck } from '${process.cwd()}/server/services/deployment.ts';
+        import { KNOWLEDGE_CONNECTORS } from '${process.cwd()}/shared/zkn-connectors.ts';
+
+        // 1. Fresh DB initialisation
+        initDatabase();
+        const initStatus = getDatabaseInitStatus();
+        assert.equal(initStatus.initialized, true);
+        assert.equal(initStatus.lastInitError, null);
+        assert.equal(initStatus.zknSeed?.ok, true);
+
+        // 2. Migration finished & recorded before/with seeding
+        const migrations = db.prepare('SELECT version FROM zapp_schema_migrations').all().map((r) => r.version);
+        assert.ok(migrations.includes('2026-12-28-zkn-cicd-v1'));
+        assert.ok(migrations.includes('2026-12-28-zkn-connectors-seed-v1'));
+
+        // 3. All 16 connectors persisted accurately
+        assert.equal(KNOWLEDGE_CONNECTORS.length, 16);
+        const rows = db.prepare('SELECT id, enabled, auth_required, cursor_token FROM zkn_sources ORDER BY id ASC').all();
+        assert.equal(rows.length, 16);
+        const seededIds = new Set(rows.map((r) => r.id));
+        for (const def of KNOWLEDGE_CONNECTORS) {
+          assert.ok(seededIds.has(def.id), 'Missing connector ' + def.id);
+        }
+
+        // 4. Health check reads the exact same database path and reports full breakdown
+        const healthy = runDeepHealthCheck();
+        assert.equal(healthy.ok, true);
+        assert.equal(healthy.checks.knowledgeNetwork.dbPath, dbPath);
+        assert.equal(healthy.checks.knowledgeNetwork.connectorsRegistered, 16);
+        assert.equal(healthy.checks.knowledgeNetwork.connectorsSeeded, 16);
+        assert.equal(healthy.checks.knowledgeNetwork.connectorsEnabled, 16);
+        assert.equal(healthy.checks.knowledgeNetwork.connectorsAuthRequired, 1);
+        assert.equal(healthy.checks.knowledgeNetwork.seedStatus, 'ok');
+
+        // 5. Simulated restart preserves runtime state and creates zero duplicates
+        db.prepare("UPDATE zkn_sources SET enabled = 0, cursor_token = 'cursor-keep' WHERE id = 'arxiv'").run();
+        initDatabase();
+        const again = ensureConnectorRegistrySeeded();
+        assert.equal(again.ok, true);
+        assert.equal(again.seededCount, 16);
+        assert.equal(again.enabledCount, 15);
+        const arxiv = db.prepare("SELECT enabled, cursor_token FROM zkn_sources WHERE id = 'arxiv'").get();
+        assert.equal(arxiv.enabled, 0);
+        assert.equal(arxiv.cursor_token, 'cursor-keep');
+        const listAfter = listKnowledgeConnectors();
+        assert.equal(listAfter.length, 16);
+
+        // Verify disabled connector is reflected honestly in health check
+        const withDisabled = runDeepHealthCheck();
+        assert.equal(withDisabled.ok, true);
+        assert.equal(withDisabled.checks.knowledgeNetwork.connectorsEnabled, 15);
+
+        // 6. Partial seed produces honest unhealthy readiness
+        db.prepare("DELETE FROM zkn_sources WHERE id = 'nvd'").run();
+        const partial = runDeepHealthCheck();
+        assert.equal(partial.ok, false);
+        assert.equal(partial.status, 'error');
+        assert.equal(partial.checks.knowledgeNetwork.ok, false);
+        assert.equal(partial.checks.knowledgeNetwork.seedStatus, 'partial');
+        assert.equal(partial.checks.knowledgeNetwork.connectorsSeeded, 15);
+        assert.deepEqual(partial.checks.knowledgeNetwork.connectorsMissing, ['nvd']);
+
+        // 7. Missing seed produces honest unhealthy readiness
+        db.prepare('DELETE FROM zkn_sources').run();
+        const missing = runDeepHealthCheck();
+        assert.equal(missing.ok, false);
+        assert.equal(missing.status, 'error');
+        assert.equal(missing.checks.knowledgeNetwork.ok, false);
+        assert.equal(missing.checks.knowledgeNetwork.seedStatus, 'missing');
+        assert.equal(missing.checks.knowledgeNetwork.connectorsSeeded, 0);
+
+        // 8. Re-seeding restores healthy status cleanly
+        seedKnowledgeConnectors();
+        const restored = runDeepHealthCheck();
+        assert.equal(restored.ok, true);
+        assert.equal(restored.checks.knowledgeNetwork.connectorsSeeded, 16);
+
+        console.log('FRESH_DB_OK');
+      `;
+      const out = execFileSync('npx', ['tsx', '-e', script], { cwd: tmpDir, encoding: 'utf8' });
+      assert.ok(out.includes('FRESH_DB_OK'), `Unexpected output: ${out}`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns HTTP 503 on /readyz and /api/health when ZKN seed data is missing or failed', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zapp-zkn-fail-'));
+    try {
+      const script = `
+        import assert from 'node:assert/strict';
+        import express from '${process.cwd()}/node_modules/express/index.js';
+        import { db, initDatabase, seedKnowledgeConnectors } from '${process.cwd()}/server/db.ts';
+        import { healthCheckMiddleware } from '${process.cwd()}/server/health.ts';
+
+        (async () => {
+          initDatabase();
+          const app = express();
+          app.use(healthCheckMiddleware);
+          const srv = app.listen(0);
+          await new Promise((r) => srv.once('listening', r));
+          const port = srv.address().port;
+
+          // Wipe zkn_sources to simulate missing seed
+          db.prepare('DELETE FROM zkn_sources').run();
+          for (const ep of ['/readyz', '/api/health']) {
+            const res = await fetch('http://127.0.0.1:' + port + ep);
+            assert.equal(res.status, 503, ep + ' must return 503 when zkn_sources is empty');
+            const body = await res.json();
+            assert.equal(body.ok, false);
+            assert.equal(body.status, 'error');
+            assert.equal(body.checks.knowledgeNetwork.ok, false);
+            assert.equal(body.checks.knowledgeNetwork.seedStatus, 'missing');
+            assert.equal(body.checks.knowledgeNetwork.connectorsSeeded, 0);
+          }
+
+          // Liveness stays 200 so orchestrators distinguish alive vs ready
+          const live = await fetch('http://127.0.0.1:' + port + '/healthz');
+          assert.equal(live.status, 200);
+
+          // Simulate failed seed (dropped table) -> seed throws and logs clearly
+          db.exec('DROP TABLE zkn_sources');
+          let threw = false;
+          try {
+            seedKnowledgeConnectors();
+          } catch {
+            threw = true;
+          }
+          assert.equal(threw, true, 'Failed seed operation must throw instead of failing silently');
+
+          const failedReady = await fetch('http://127.0.0.1:' + port + '/readyz');
+          assert.equal(failedReady.status, 503);
+          const failedBody = await failedReady.json();
+          assert.equal(failedBody.ok, false);
+          assert.equal(failedBody.checks.knowledgeNetwork.seedStatus, 'failed');
+
+          await new Promise((r) => srv.close(r));
+          console.log('SEED_FAIL_503_OK');
+        })().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+      `;
+      const out = execFileSync('npx', ['tsx', '-e', script], { cwd: tmpDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      assert.ok(out.includes('SEED_FAIL_503_OK'), `Unexpected output: ${out}`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
