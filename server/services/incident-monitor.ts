@@ -67,7 +67,14 @@ export interface HealingActionRecord {
 }
 
 const SLOW_API_THRESHOLD_MS = 1500;
+const SLOW_AI_OR_AUDIT_THRESHOLD_MS = 30000;
 const HIGH_HEAP_MB_THRESHOLD = 1024;
+
+function isLongRunningAiOrAuditPath(reqPath: string): boolean {
+  return /\/(?:chat|collective|orchestration|owner\/chat|owner\/audit\/run|owner\/proposals\/[^/]+\/(?:test|evaluate)|autonomy\/run|knowledge\/sync)/i.test(
+    reqPath
+  );
+}
 
 // Sliding window API counters (reset on each telemetry sample)
 let reqCountWindow = 0;
@@ -260,6 +267,9 @@ export function incidentTelemetryMiddleware(req: Request, res: Response, next: N
     const elapsed = Date.now() - started;
     reqCountWindow++;
     totalDurationMsWindow += elapsed;
+    const slowThreshold = isLongRunningAiOrAuditPath(req.path)
+      ? SLOW_AI_OR_AUDIT_THRESHOLD_MS
+      : SLOW_API_THRESHOLD_MS;
     if (res.statusCode >= 500) {
       errCountWindow++;
       try {
@@ -273,14 +283,14 @@ export function incidentTelemetryMiddleware(req: Request, res: Response, next: N
       } catch {
         // Never crash response lifecycle while recording telemetry
       }
-    } else if (elapsed >= SLOW_API_THRESHOLD_MS) {
+    } else if (elapsed >= slowThreshold) {
       slowCountWindow++;
       try {
         recordIncident({
           sourceType: 'slow_response',
           severity: 'low',
           component: `${req.method} ${req.path}`.slice(0, 120),
-          errorMessage: `Slow API response (${elapsed}ms >= ${SLOW_API_THRESHOLD_MS}ms threshold)`,
+          errorMessage: `Slow API response (${elapsed}ms >= ${slowThreshold}ms threshold)`,
           metadata: { statusCode: res.statusCode, durationMs: elapsed },
         });
       } catch {

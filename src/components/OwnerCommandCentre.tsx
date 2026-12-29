@@ -2,10 +2,12 @@ import {
   Activity,
   AlertTriangle,
   BookOpen,
+  Brain,
   CheckCircle2,
   ClipboardCheck,
   Database,
   GitPullRequest,
+  Layers,
   Loader2,
   Menu,
   MessageSquare,
@@ -32,13 +34,15 @@ import type { SafeUser } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { KnowledgeNetworkTab } from './KnowledgeNetworkTab';
 import { DeploymentStatusTab } from './DeploymentStatusTab';
+import { CerebralIntelligenceTab } from './CerebralIntelligenceTab';
+import { McyCollectivePanel } from './McyCollectivePanel';
 
 interface OwnerCommandCentreProps {
   user: SafeUser;
   onOpenMobileMenu: () => void;
 }
 
-type CommandTab = 'mcy' | 'dashboard' | 'auditor' | 'calibration' | 'research' | 'knowledge' | 'deployment' | 'upgrades';
+type CommandTab = 'mcy' | 'collective' | 'cerebral' | 'dashboard' | 'auditor' | 'calibration' | 'research' | 'knowledge' | 'deployment' | 'upgrades';
 
 export function OwnerCommandCentre({ user, onOpenMobileMenu }: OwnerCommandCentreProps) {
   const [tab, setTab] = useState<CommandTab>('mcy');
@@ -96,9 +100,9 @@ export function OwnerCommandCentre({ user, onOpenMobileMenu }: OwnerCommandCentr
       <div className="flex flex-1 items-center justify-center bg-[var(--zapp-bg-app)] p-6 text-center">
         <div className="max-w-md rounded-2xl border border-red-500/30 bg-red-500/10 p-6 space-y-2">
           <ShieldAlert className="mx-auto h-8 w-8 text-red-400" />
-          <h2 className="text-base font-semibold">Owner Access Required</h2>
+          <h2 className="text-base font-semibold">MCY Algorithm — Owner Access Required</h2>
           <p className="text-xs text-[var(--zapp-text-secondary)]">
-            Zapp Algorithm Command Centre (MCY Mode) is strictly restricted to authenticated administrators.
+            MCY Algorithm (Musa&apos;s private Jarvis intelligence system) is strictly restricted to authenticated administrators.
           </p>
         </div>
       </div>
@@ -168,7 +172,9 @@ export function OwnerCommandCentre({ user, onOpenMobileMenu }: OwnerCommandCentr
   };
 
   const tabs: Array<{ id: CommandTab; label: string; icon: typeof MessageSquare }> = [
-    { id: 'mcy', label: 'MCY Assistant', icon: MessageSquare },
+    { id: 'mcy', label: 'Personal AI', icon: MessageSquare },
+    { id: 'collective', label: 'Collective & Models', icon: Layers },
+    { id: 'cerebral', label: 'Cerebral AI', icon: Brain },
     { id: 'dashboard', label: 'Health', icon: Activity },
     { id: 'auditor', label: 'Auditor', icon: ClipboardCheck },
     { id: 'calibration', label: 'Calibration & Decisions', icon: Sigma },
@@ -197,9 +203,9 @@ export function OwnerCommandCentre({ user, onOpenMobileMenu }: OwnerCommandCentr
             <ShieldCheck className="h-5 w-5" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-base font-semibold truncate">Zapp Algorithm Command Centre</h1>
+            <h1 className="text-base font-semibold truncate">MCY Algorithm</h1>
             <p className="text-xs text-[var(--zapp-text-secondary)] truncate">
-              Private MCY Owner Mode · Authenticated Admin ({user.email})
+              Personal Intelligence · Musa&apos;s Private Jarvis ({user.email})
             </p>
           </div>
         </div>
@@ -240,9 +246,9 @@ export function OwnerCommandCentre({ user, onOpenMobileMenu }: OwnerCommandCentr
             <div className="flex-1 space-y-3 overflow-y-auto pr-1">
               {messages.length === 0 ? (
                 <div className="rounded-2xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] p-6 space-y-2 text-sm">
-                  <p className="font-semibold text-amber-400">Private MCY Owner Conversation</p>
+                  <p className="font-semibold text-amber-400">MCY ALGORITHM — Personal Intelligence</p>
                   <p className="text-[var(--zapp-text-secondary)] text-xs leading-relaxed">
-                    Start with <strong>"MCY"</strong> or ask anything naturally about Zapp&apos;s health, algorithm audits, routing decisions, provider costs, or proposed upgrades. I only report verified facts from live server state and never modify production code without your explicit approval.
+                    Welcome back, Musa. Talk naturally as you would with Jarvis — one unified voice powered by the single Central MCY Algorithm, with <strong>Google Gemini and OpenRouter</strong> as primary intelligence &amp; engineering partners alongside OpenAI, DeepSeek, Grok, Mistral, Cohere, Cloudflare AI, and Cerebral AI. Nothing in production is ever modified without your explicit approval.
                   </p>
                 </div>
               ) : (
@@ -257,12 +263,16 @@ export function OwnerCommandCentre({ user, onOpenMobileMenu }: OwnerCommandCentr
                   >
                     <div className="flex items-center justify-between text-[11px] text-[var(--zapp-text-secondary)] mb-1.5">
                       <span className="font-semibold uppercase tracking-wide">
-                        {m.role === 'owner' ? 'MCY Owner' : `Zapp (${m.providerUsed}${m.isFallback ? ' · grounded snapshot' : ''})`}
+                        {m.role === 'owner'
+                          ? 'Musa'
+                          : m.isFallback
+                          ? 'MCY Algorithm (offline fallback)'
+                          : `MCY Algorithm (${m.providerUsed})`}
                       </span>
                       <span>{new Date(m.createdAt).toLocaleTimeString()}</span>
                     </div>
                     <MarkdownRenderer content={m.content} />
-                    {m.evidenceRefs.length > 0 && (
+                    {m.evidenceRefs.length > 0 && !/^(hi|hello|hey|yo|sup|how are you|let's chat)/i.test(m.content) && (
                       <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-[var(--zapp-border)] pt-2">
                         {m.evidenceRefs.map((ref, idx) => (
                           <span
@@ -286,8 +296,16 @@ export function OwnerCommandCentre({ user, onOpenMobileMenu }: OwnerCommandCentr
               <textarea
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    if (chatInput.trim() && !sending) {
+                      void handleSendChat(e as unknown as React.FormEvent);
+                    }
+                  }
+                }}
                 rows={2}
-                placeholder='Start with "MCY" or ask about audits, weaknesses, calibration, or upgrades...'
+                placeholder="Talk to MCY Algorithm — chat naturally or ask about audits, models, calibration, or upgrades..."
                 className="flex-1 resize-none bg-transparent text-sm outline-none"
               />
               <button
@@ -666,6 +684,9 @@ export function OwnerCommandCentre({ user, onOpenMobileMenu }: OwnerCommandCentr
             )}
           </div>
         )}
+
+        {tab === 'collective' && <McyCollectivePanel />}
+        {tab === 'cerebral' && <CerebralIntelligenceTab />}
       </main>
     </div>
   );

@@ -3,6 +3,7 @@ import { requireAdmin, requireAuth, type AuthenticatedRequest } from '../auth.ts
 import { db } from '../db.ts';
 import { logSystemError } from '../ai-engine.ts';
 import { recordAuditLog } from '../services/audit-service.ts';
+import { recordSecurityEvent } from '../services/security-events.ts';
 import { createWhatsAppClient, WhatsAppApiError, WhatsAppNotConfiguredError } from '../whatsapp/client.ts';
 import { getWhatsAppConfig, getWhatsAppPublicStatus, normalizeWaId } from '../whatsapp/config.ts';
 import {
@@ -59,6 +60,13 @@ export function createWhatsAppWebhookRouter(
         errorCode: `HTTP_${result.statusCode}`,
         message: result.body,
       });
+      recordSecurityEvent({
+        severity: result.statusCode === 403 ? 'high' : 'warning',
+        eventType: 'whatsapp_webhook_verify_failed',
+        resourceType: 'whatsapp_webhook',
+        ipAddress: req.ip || 'unknown',
+        details: { statusCode: result.statusCode, reason: result.body },
+      });
       res.status(result.statusCode).type('text/plain').send(result.body);
       return;
     }
@@ -79,8 +87,24 @@ export function createWhatsAppWebhookRouter(
 
     const cfg = getWhatsAppConfig();
     const rawReq = req as RawBodyRequest;
-    const rawPayload: Buffer | string =
-      rawReq.rawBodyBuffer || rawReq.rawBody || JSON.stringify(req.body || {});
+    const rawPayload: Buffer | string | null = Buffer.isBuffer(rawReq.rawBodyBuffer)
+      ? rawReq.rawBodyBuffer
+      : typeof rawReq.rawBody === 'string'
+      ? rawReq.rawBody
+      : null;
+
+    if (rawPayload === null) {
+      recordSecurityEvent({
+        severity: 'high',
+        eventType: 'whatsapp_webhook_missing_raw_body',
+        resourceType: 'whatsapp_webhook',
+        ipAddress: ip,
+        details: { reason: 'Raw HTTP request bytes unavailable; failing closed instead of re-serializing JSON.' },
+      });
+      res.status(400).json({ error: 'Raw webhook payload bytes unavailable for signature verification.' });
+      return;
+    }
+
     const signatureHeader =
       typeof req.headers['x-hub-signature-256'] === 'string'
         ? req.headers['x-hub-signature-256']
@@ -100,13 +124,40 @@ export function createWhatsAppWebhookRouter(
         errorCode: 'WEBHOOK_SIGNATURE',
         message: sigCheck.reason || 'Webhook signature verification failed.',
       });
+      recordSecurityEvent({
+        severity: statusCode === 503 ? 'warning' : 'high',
+        eventType: statusCode === 503 ? 'whatsapp_webhook_unconfigured' : 'whatsapp_webhook_signature_failed',
+        resourceType: 'whatsapp_webhook',
+        ipAddress: ip,
+        details: {
+          statusCode,
+          reason: sigCheck.reason || 'Webhook signature verification failed.',
+          hasSignatureHeader: Boolean(signatureHeader),
+        },
+      });
       res.status(statusCode).json({ error: sigCheck.reason || 'Invalid webhook signature.' });
       return;
     }
 
-    const payload = req.body as { object?: unknown } | undefined;
-    if (!payload || typeof payload !== 'object' || payload.object !== 'whatsapp_business_account') {
-      res.status(400).json({ error: 'Unsupported WhatsApp webhook payload object.' });
+    const payload = req.body as { object?: unknown; entry?: unknown } | undefined;
+    if (
+      !payload ||
+      typeof payload !== 'object' ||
+      payload.object !== 'whatsapp_business_account' ||
+      !Array.isArray(payload.entry) ||
+      payload.entry.length > 100
+    ) {
+      recordSecurityEvent({
+        severity: 'info',
+        eventType: 'whatsapp_webhook_invalid_payload',
+        resourceType: 'whatsapp_webhook',
+        ipAddress: ip,
+        details: {
+          objectType: typeof payload?.object === 'string' ? payload.object.slice(0, 40) : typeof payload?.object,
+          hasEntryArray: Array.isArray(payload?.entry),
+        },
+      });
+      res.status(400).json({ error: 'Unsupported or malformed WhatsApp webhook payload.' });
       return;
     }
 

@@ -175,7 +175,7 @@ export function buildHardenedJsRunnerScript(userCode: string, dropUidGid: boolea
   const dropBlock = dropUidGid
     ? `
     if (typeof process.getuid === 'function' && process.getuid() === 0) {
-      try { process.setgid(65534); process.setuid(65534); } catch {}
+      try { process.setgid(65534); process.setuid(65534); } catch (_privErr) { /* best-effort drop when running unprivileged */ }
     }
     `
     : '';
@@ -598,7 +598,9 @@ export async function executeSandboxedCode(req: SandboxExecutionRequest): Promis
         } catch {
           try {
             child.kill('SIGKILL');
-          } catch {}
+          } catch (_killErr) {
+            /* process may have already exited between group kill and direct kill */
+          }
         }
       };
 

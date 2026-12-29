@@ -85,7 +85,7 @@ import { getOrchestrationRunSnapshot } from './server/agents/orchestrator.ts';
 import { getWorkspaceByIdForUser } from './server/agents/registry.ts';
 import type { OrchestrationMode } from './shared/orchestration.ts';
 import { recordAuditLog } from './server/services/audit-service.ts';
-import { createSqliteBackup, listBackups, verifyAndRestoreBackupToTemp } from './server/services/backup.ts';
+import { createSqliteBackup, listBackups, startAutomatedBackupScheduler, verifyAndRestoreBackupToTemp } from './server/services/backup.ts';
 import {
   applyControlledBetaProfile,
   createBetaInvite,
@@ -2473,6 +2473,7 @@ const PORT = Number(process.env.PORT) || 3000;
 async function startServer() {
   startContinuousMonitoring(60_000);
   startScheduledAlgorithmAudits(6 * 60 * 60 * 1000);
+  startAutomatedBackupScheduler();
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {

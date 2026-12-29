@@ -132,28 +132,29 @@ export function searchKnowledgeDocumentsHybrid(params: {
   const qVec = buildSparseEmbeddingVector(queryText);
   const safeLimit = Math.max(1, Math.min(40, params.limit ?? 8));
 
-  const where: string[] = [];
-  const args: unknown[] = [];
-  if (params.domains && params.domains.length > 0) {
-    where.push(`domain IN (${params.domains.map(() => '?').join(',')})`);
-    args.push(...params.domains);
-  }
-  if (params.connectorIds && params.connectorIds.length > 0) {
-    where.push(`connector_id IN (${params.connectorIds.map(() => '?').join(',')})`);
-    args.push(...params.connectorIds);
-  }
-  if (params.includeStale === false) {
-    where.push(`freshness_status NOT IN ('stale', 'superseded')`);
-  }
-  if (params.minTrustScore !== undefined) {
-    where.push(`trust_score >= ?`);
-    args.push(params.minTrustScore);
-  }
+  const domainsJson = params.domains && params.domains.length > 0 ? JSON.stringify(params.domains) : null;
+  const connectorsJson = params.connectorIds && params.connectorIds.length > 0 ? JSON.stringify(params.connectorIds) : null;
+  const excludeStaleFlag = params.includeStale === false ? 1 : 0;
+  const minTrust = params.minTrustScore !== undefined ? params.minTrustScore : null;
 
-  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
   const rows = db
-    .prepare(`SELECT * FROM zkn_documents ${whereSql} ORDER BY updated_at DESC LIMIT 250`)
-    .all(...args) as Array<Record<string, unknown>>;
+    .prepare(
+      `SELECT * FROM zkn_documents
+       WHERE (? IS NULL OR domain IN (SELECT value FROM json_each(?)))
+         AND (? IS NULL OR connector_id IN (SELECT value FROM json_each(?)))
+         AND (? = 0 OR freshness_status NOT IN ('stale', 'superseded'))
+         AND (? IS NULL OR trust_score >= ?)
+       ORDER BY updated_at DESC LIMIT 250`
+    )
+    .all(
+      domainsJson,
+      domainsJson,
+      connectorsJson,
+      connectorsJson,
+      excludeStaleFlag,
+      minTrust,
+      minTrust
+    ) as Array<Record<string, unknown>>;
 
   const scored: KnowledgeSearchResult[] = [];
   for (const r of rows) {
@@ -213,25 +214,19 @@ export function listKnowledgeDocuments(filters?: {
   freshnessStatus?: KnowledgeDocument['freshnessStatus'];
   limit?: number;
 }): KnowledgeDocument[] {
-  const where: string[] = [];
-  const args: unknown[] = [];
-  if (filters?.domain) {
-    where.push('domain = ?');
-    args.push(filters.domain);
-  }
-  if (filters?.connectorId) {
-    where.push('connector_id = ?');
-    args.push(filters.connectorId);
-  }
-  if (filters?.freshnessStatus) {
-    where.push('freshness_status = ?');
-    args.push(filters.freshnessStatus);
-  }
-  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const domain = filters?.domain || null;
+  const connectorId = filters?.connectorId || null;
+  const freshnessStatus = filters?.freshnessStatus || null;
   const safeLimit = Math.max(1, Math.min(200, filters?.limit ?? 50));
   const rows = db
-    .prepare(`SELECT * FROM zkn_documents ${whereSql} ORDER BY retrieved_at DESC LIMIT ?`)
-    .all(...args, safeLimit) as Array<Record<string, unknown>>;
+    .prepare(
+      `SELECT * FROM zkn_documents
+       WHERE (? IS NULL OR domain = ?)
+         AND (? IS NULL OR connector_id = ?)
+         AND (? IS NULL OR freshness_status = ?)
+       ORDER BY retrieved_at DESC LIMIT ?`
+    )
+    .all(domain, domain, connectorId, connectorId, freshnessStatus, freshnessStatus, safeLimit) as Array<Record<string, unknown>>;
   return rows.map(mapDocumentRow);
 }
 

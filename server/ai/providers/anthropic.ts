@@ -114,8 +114,14 @@ export const anthropicProvider: AIProviderAdapter = {
     ];
 
     let response: Response | null = null;
+    const timeoutMs = request.timeoutMs ?? 25000;
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (request.signal?.aborted) throw new Error('Generation stopped by user.');
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const combinedSignal = request.signal
+        ? AbortSignal.any([request.signal, timeoutSignal])
+        : timeoutSignal;
+
       const res = await fetch(`${safeBaseUrl}/messages`, {
         method: 'POST',
         headers: {
@@ -131,7 +137,7 @@ export const anthropicProvider: AIProviderAdapter = {
           stream: true,
         }),
         redirect: 'error',
-        signal: request.signal,
+        signal: combinedSignal,
       });
 
       if (!res.ok) {
@@ -173,28 +179,49 @@ export const anthropicProvider: AIProviderAdapter = {
           const trimmed = line.trim();
           if (!trimmed.startsWith('data:')) continue;
           const data = trimmed.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          let parsed: {
+            type?: string;
+            delta?: { text?: string };
+            message?: { usage?: { input_tokens?: number } };
+            usage?: { output_tokens?: number };
+            error?: { message?: string; type?: string };
+          } | null = null;
           try {
-            const parsed = JSON.parse(data) as {
+            parsed = JSON.parse(data) as {
               type?: string;
               delta?: { text?: string };
               message?: { usage?: { input_tokens?: number } };
               usage?: { output_tokens?: number };
+              error?: { message?: string; type?: string };
             };
-            if (parsed.type === 'message_start' && parsed.message?.usage?.input_tokens) {
-              promptTokens = parsed.message.usage.input_tokens;
-            } else if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
-              fullText += parsed.delta.text;
-              onChunk(parsed.delta.text);
-            } else if (parsed.type === 'message_delta' && parsed.usage?.output_tokens) {
-              completionTokens = parsed.usage.output_tokens;
-            }
           } catch {
             // Ignore non-JSON lines
+            continue;
+          }
+          if (parsed?.type === 'error' || parsed?.error?.message) {
+            const errMsg = sanitizeErrorMessage(parsed.error?.message || parsed.error?.type || 'Stream error');
+            if (/rate_limit|429|quota|credit/i.test(errMsg)) {
+              throw new ProviderRateLimitError('anthropic', `Anthropic stream error: ${errMsg}`, 429);
+            }
+            throw new ProviderUnavailableError('anthropic', `Anthropic stream error: ${errMsg}`);
+          }
+          if (parsed?.type === 'message_start' && parsed.message?.usage?.input_tokens) {
+            promptTokens = parsed.message.usage.input_tokens;
+          } else if (parsed?.type === 'content_block_delta' && parsed.delta?.text) {
+            fullText += parsed.delta.text;
+            onChunk(parsed.delta.text);
+          } else if (parsed?.type === 'message_delta' && parsed.usage?.output_tokens) {
+            completionTokens = parsed.usage.output_tokens;
           }
         }
       }
     } finally {
       reader.releaseLock();
+    }
+
+    if (!fullText && !request.signal?.aborted) {
+      throw new ProviderUnavailableError('anthropic', 'Empty response stream from Anthropic');
     }
 
     return {

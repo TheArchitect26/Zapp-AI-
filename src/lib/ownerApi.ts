@@ -23,6 +23,33 @@ import type {
   ScientificToolId,
 } from '../../shared/knowledge';
 import type { DeepHealthReport, DeploymentStatusPayload } from '../../shared/deployment';
+import type {
+  CerebralApiStatus,
+  CerebralArchitectureMap,
+  CerebralBridgeLogEntry,
+  CerebralBridgeRequestType,
+  CerebralDefectFinding,
+  CerebralImprovementRecord,
+  CerebralLifecycleStatus,
+  CerebralMemoryCategory,
+  CerebralMemoryEntry,
+  CerebralMessage,
+  CerebralNotification,
+  CerebralOverviewPayload,
+  CerebralPatchOperation,
+  CerebralPredictionMetrics,
+  CerebralPredictionRecord,
+  CerebralProviderEvaluation,
+} from '../../shared/cerebral';
+import type { FullDiscoveryReport, GeminiCerebralCollabResult, McyTaskTier } from '../../shared/mcy';
+import type {
+  McyPartnerEcosystemStatus,
+  McyPartnerId,
+  PartnerCollaborationResult,
+  PartnerJointAuditResult,
+  PartnerProposalReviewResult,
+} from '../../shared/mcy-partners';
+import type { ZciMode, ZciSessionResult } from '../../shared/collective';
 
 export interface OwnerOverviewPayload {
   generatedAt: string;
@@ -315,5 +342,253 @@ export const ownerApi = {
   },
   getDeploymentHealth() {
     return ownerRequest<DeepHealthReport>('/api/owner/deployment/health');
+  },
+  // ==================== CEREBRAL AI — AUTONOMOUS ALGORITHM ARCHITECT ====================
+  getCerebralOverview() {
+    return ownerRequest<CerebralOverviewPayload>('/api/owner/cerebral/overview');
+  },
+  getCerebralStatus() {
+    return ownerRequest<{ apiStatus: CerebralApiStatus }>('/api/owner/cerebral/status');
+  },
+  verifyCerebralStatus() {
+    return ownerRequest<{ apiStatus: CerebralApiStatus & { ok: boolean } }>(
+      '/api/owner/cerebral/status/verify',
+      { method: 'POST' }
+    );
+  },
+  getCerebralMessages(limit = 60) {
+    return ownerRequest<{ messages: CerebralMessage[] }>(`/api/owner/cerebral/messages?limit=${limit}`);
+  },
+  sendCerebralChat(message: string) {
+    return ownerRequest<{ ownerMessage: CerebralMessage; cerebralMessage: CerebralMessage }>(
+      '/api/owner/cerebral/chat',
+      { method: 'POST', body: JSON.stringify({ message }) }
+    );
+  },
+  getCerebralArchitecture() {
+    return ownerRequest<{ architecture: CerebralArchitectureMap; defects: CerebralDefectFinding[] }>(
+      '/api/owner/cerebral/architecture'
+    );
+  },
+  listCerebralCodeFiles(subdir?: string) {
+    const q = subdir ? `?subdir=${encodeURIComponent(subdir)}` : '';
+    return ownerRequest<{ files: string[] }>(`/api/owner/cerebral/code/files${q}`);
+  },
+  readCerebralCodeFile(filePath: string) {
+    return ownerRequest<{
+      file: {
+        filePath: string;
+        sizeBytes: number;
+        lineCount: number;
+        sha256: string;
+        truncated: boolean;
+        content: string;
+        redacted: boolean;
+      };
+    }>(`/api/owner/cerebral/code/read?path=${encodeURIComponent(filePath)}`);
+  },
+  searchCerebralCode(q: string) {
+    return ownerRequest<{ matches: Array<{ filePath: string; line: number; preview: string }> }>(
+      `/api/owner/cerebral/code/search?q=${encodeURIComponent(q)}`
+    );
+  },
+  runCerebralAudit() {
+    return ownerRequest<{
+      auditedAt: string;
+      architecture: CerebralArchitectureMap;
+      defects: CerebralDefectFinding[];
+      health: DeepHealthReport;
+      providers: CerebralProviderEvaluation[];
+      predictions: CerebralPredictionMetrics;
+      algorithmAudit: AlgorithmAuditReport;
+    }>('/api/owner/cerebral/audit', { method: 'POST' });
+  },
+  getCerebralImprovements(status?: CerebralLifecycleStatus) {
+    const q = status ? `?status=${encodeURIComponent(status)}` : '';
+    return ownerRequest<{ improvements: CerebralImprovementRecord[] }>(
+      `/api/owner/cerebral/improvements${q}`
+    );
+  },
+  proposeCerebralImprovement(payload: {
+    title: string;
+    category?: string;
+    findingRef?: string;
+    rootCause: string;
+    rationale?: string;
+    targetFiles?: string[];
+    patches?: CerebralPatchOperation[];
+    diffSummary?: string;
+    benchmarkBefore?: Record<string, number>;
+  }) {
+    return ownerRequest<{ improvement: CerebralImprovementRecord }>('/api/owner/cerebral/improvements', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  testCerebralImprovement(id: string) {
+    return ownerRequest<{ improvement: CerebralImprovementRecord }>(
+      `/api/owner/cerebral/improvements/${encodeURIComponent(id)}/test`,
+      { method: 'POST' }
+    );
+  },
+  decideCerebralImprovement(id: string, decision: 'approved' | 'rejected' | 'rolled_back', note = '') {
+    return ownerRequest<{ improvement: CerebralImprovementRecord }>(
+      `/api/owner/cerebral/improvements/${encodeURIComponent(id)}/decide`,
+      { method: 'POST', body: JSON.stringify({ decision, note }) }
+    );
+  },
+  rollbackCerebralImprovement(id: string, reason: string) {
+    return ownerRequest<{ improvement: CerebralImprovementRecord }>(
+      `/api/owner/cerebral/improvements/${encodeURIComponent(id)}/rollback`,
+      { method: 'POST', body: JSON.stringify({ reason }) }
+    );
+  },
+  getCerebralPredictions(domain?: string) {
+    const q = domain ? `?domain=${encodeURIComponent(domain)}` : '';
+    return ownerRequest<{ predictions: CerebralPredictionRecord[]; metrics: CerebralPredictionMetrics }>(
+      `/api/owner/cerebral/predictions${q}`
+    );
+  },
+  recordCerebralPrediction(payload: {
+    domain?: string;
+    subject: string;
+    predictedOutcome: string;
+    predictedProbability: number;
+    supportingEvidence?: string[];
+    assumptions?: string[];
+    uncertaintyNote?: string;
+    predictedValue?: number | null;
+  }) {
+    return ownerRequest<{ prediction: CerebralPredictionRecord }>('/api/owner/cerebral/predictions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  resolveCerebralPrediction(
+    id: string,
+    payload: { actualOutcome: 0 | 1; actualValue?: number | null; outcomeNotes?: string }
+  ) {
+    return ownerRequest<{ prediction: CerebralPredictionRecord }>(
+      `/api/owner/cerebral/predictions/${encodeURIComponent(id)}/resolve`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+  evaluateCerebralProviders() {
+    return ownerRequest<{ evaluations: CerebralProviderEvaluation[] }>(
+      '/api/owner/cerebral/providers/evaluate'
+    );
+  },
+  getCerebralMemory(q = '', category?: CerebralMemoryCategory) {
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (category) params.set('category', category);
+    const qs = params.toString();
+    return ownerRequest<{ entries: CerebralMemoryEntry[] }>(
+      `/api/owner/cerebral/memory${qs ? `?${qs}` : ''}`
+    );
+  },
+  recordCerebralMemory(payload: {
+    category?: CerebralMemoryCategory;
+    title: string;
+    content: string;
+    tags?: string[];
+    sourceRef?: string;
+    outcomeStatus?: 'info' | 'succeeded' | 'failed' | 'pending' | 'rolled_back';
+  }) {
+    return ownerRequest<{ entry: CerebralMemoryEntry }>('/api/owner/cerebral/memory', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  getCerebralNotifications() {
+    return ownerRequest<{ notifications: CerebralNotification[] }>('/api/owner/cerebral/notifications');
+  },
+  markCerebralNotificationRead(id: string) {
+    return ownerRequest<{ ok: boolean }>(
+      `/api/owner/cerebral/notifications/${encodeURIComponent(id)}/read`,
+      { method: 'POST' }
+    );
+  },
+  getCerebralBridgeLogs() {
+    return ownerRequest<{ logs: CerebralBridgeLogEntry[] }>('/api/owner/cerebral/bridge/logs');
+  },
+  requestCerebralBridgeAnalysis(payload: {
+    requestType: CerebralBridgeRequestType;
+    summary: string;
+    context?: Record<string, unknown>;
+  }) {
+    return ownerRequest<{
+      id: string;
+      requestType: CerebralBridgeRequestType;
+      advisoryOnly: true;
+      overridesCentralAlgorithm: false;
+      summary: string;
+      recommendations: string[];
+      evidenceSnapshot: Record<string, unknown>;
+      createdAt: string;
+    }>('/api/owner/cerebral/bridge/request', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  // ==================== MCY ALGORITHM — MODEL DISCOVERY, COLLECTIVE DEBATE & GEMINI COLLAB ====================
+  discoverModels(forceRefresh = false) {
+    return ownerRequest<FullDiscoveryReport>('/api/owner/models/discover', {
+      method: forceRefresh ? 'POST' : 'GET',
+    });
+  },
+  getCollectiveSessions(limit = 15) {
+    return ownerRequest<{ sessions: ZciSessionResult[] }>(`/api/owner/collective/sessions?limit=${limit}`);
+  },
+  runCollectiveDebate(payload: {
+    question: string;
+    mode?: ZciMode;
+    includeCerebral?: boolean;
+    budgetUsd?: number;
+    enableWebSearch?: boolean;
+  }) {
+    return ownerRequest<{ session: ZciSessionResult }>('/api/owner/collective/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  runGeminiCerebralCollab(payload: { topic: string; taskTier?: McyTaskTier; codeContext?: string }) {
+    return ownerRequest<{ result: GeminiCerebralCollabResult }>('/api/owner/cerebral/gemini-collaborate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  // ==================== MCY ALGORITHM — PRIMARY PARTNERS (GEMINI + OPENROUTER) ====================
+  getPartnerStatus(refresh = false) {
+    return ownerRequest<McyPartnerEcosystemStatus>(`/api/owner/partners/status${refresh ? '?refresh=1' : ''}`);
+  },
+  runPartnerCollaboration(payload: {
+    topic: string;
+    taskTier?: McyTaskTier;
+    targetFiles?: string[];
+    includeCodeContext?: boolean;
+  }) {
+    return ownerRequest<{ result: PartnerCollaborationResult }>('/api/owner/partners/collaborate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  runPartnerJointAudit(payload?: { focus?: string; taskTier?: McyTaskTier; targetFiles?: string[] }) {
+    return ownerRequest<PartnerJointAuditResult>('/api/owner/partners/audit', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  readPartnerCode(partner: McyPartnerId, filePath: string) {
+    return ownerRequest<{
+      partner: McyPartnerId;
+      file: { filePath: string; sizeBytes: number; lineCount: number; content: string; redacted: boolean };
+    }>(`/api/owner/partners/code/read?partner=${encodeURIComponent(partner)}&path=${encodeURIComponent(filePath)}`);
+  },
+  reviewProposalWithPartners(proposalId: string) {
+    return ownerRequest<{ review: PartnerProposalReviewResult }>(
+      `/api/owner/partners/proposals/${encodeURIComponent(proposalId)}/review`,
+      { method: 'POST' }
+    );
   },
 };

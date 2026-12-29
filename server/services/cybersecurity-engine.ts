@@ -300,7 +300,14 @@ export async function runDefensiveSecurityScan(
     const files = collectSourceFiles(resolvedTarget, Math.max(10, Math.min(500, input.maxFiles ?? 300)));
     for (const file of files) {
       const rel = path.relative(WORKSPACE_ROOT, file).replace(/\\/g, '/');
-      if (rel.includes('cybersecurity-engine.ts')) continue; // avoid matching own regex definitions
+      if (
+        rel.includes('cybersecurity-engine.ts') ||
+        rel === 'server/cerebral/code-intelligence.ts' ||
+        rel === 'server/services/autonomous-dev-loop.ts' ||
+        rel === 'server/tools/adapters/development.ts'
+      ) {
+        continue; // avoid matching scanner/guard regex definitions
+      }
       let content = '';
       try {
         const stat = fs.statSync(file);

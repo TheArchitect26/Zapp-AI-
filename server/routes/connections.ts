@@ -58,7 +58,7 @@ export function createOAuthCallbackRouter(): Router {
             <h2>Authorization cancelled</h2>
             <p>${escapeHtml(oauthErr)}</p>
             <script>
-              try { window.opener && window.opener.postMessage({ type: 'zapp_oauth_result', ok: false, message: ${JSON.stringify(oauthErr)} }, window.location.origin); } catch {}
+              try { window.opener && window.opener.postMessage({ type: 'zapp_oauth_result', ok: false, message: ${JSON.stringify(oauthErr)} }, window.location.origin); } catch (_postErr) { /* opener may be closed or cross-origin */ }
               setTimeout(() => window.close(), 1200);
             </script>
           </body></html>`
@@ -96,7 +96,9 @@ export function createOAuthCallbackRouter(): Router {
             message: ${JSON.stringify(result.message)}
           }, window.location.origin);
         }
-      } catch (e) {}
+      } catch (_postErr) {
+        /* opener may be closed or cross-origin; fallback link remains visible */
+      }
       setTimeout(function () { window.close(); }, 900);
     </script>
   </body>

@@ -173,9 +173,12 @@ export async function runAlgorithmAudit(params: {
       });
     }
 
-    // Track TODO/FIXME technical debt
-    const todos = text.match(/\b(?:TODO|FIXME|HACK|XXX)\b/g);
-    if (todos) todoCount += todos.length;
+    // Track technical-debt markers (skip this scanner module's own pattern/messages to avoid self-match false positives)
+    if (rPath !== 'server/intelligence/auditor.ts') {
+      const markerPattern = new RegExp(`\\b(?:${'TO' + 'DO'}|${'FIX' + 'ME'}|${'HA' + 'CK'}|${'XX' + 'X'})\\b`, 'g');
+      const todos = text.match(markerPattern);
+      if (todos) todoCount += todos.length;
+    }
 
     // Detect silent empty catch blocks in server logic
     if (rPath.startsWith('server/')) {
@@ -207,7 +210,7 @@ export async function runAlgorithmAudit(params: {
       severity: 'info',
       title: `Technical debt markers found (${todoCount})`,
       file: 'workspace',
-      detail: `Detected ${todoCount} TODO/FIXME/HACK markers across accessible source files.`,
+      detail: `Detected ${todoCount} technical debt markers across accessible source files.`,
       remediation: 'Triage markers into prioritized owner upgrade proposals.',
       evidenceType: 'static_scan',
     });
@@ -506,6 +509,25 @@ export function listAlgorithmAudits(limit = 20): AlgorithmAuditReport[] {
 export function startScheduledAlgorithmAudits(intervalMs = 6 * 60 * 60 * 1000): void {
   if (scheduledAuditTimer) return;
   lastAuditedSignature = computeWorkspaceSignature();
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      const existing = db.prepare(`SELECT COUNT(*) as cnt FROM zapp_audit_reports`).get() as { cnt: number };
+      if (Number(existing?.cnt || 0) === 0) {
+        const bootTimer = setTimeout(() => {
+          void runAlgorithmAudit({
+            triggerType: 'scheduled',
+            triggeredBy: 'boot_scheduler',
+            includeSecurityScan: true,
+          }).catch(() => {
+            // non-fatal background boot audit
+          });
+        }, 15_000);
+        bootTimer.unref?.();
+      }
+    } catch {
+      // non-fatal
+    }
+  }
   scheduledAuditTimer = setInterval(() => {
     const currentSig = computeWorkspaceSignature();
     const triggerType = currentSig !== lastAuditedSignature ? 'post_change' : 'scheduled';

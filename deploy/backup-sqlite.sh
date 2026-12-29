@@ -3,6 +3,7 @@
 # Creates a timestamped backup + SHA-256 checksum + integrity_check verification before deploys/migrations.
 # Never deletes or overwrites the live database file.
 set -euo pipefail
+umask 077
 
 BACKUP_DIR="${ZAPP_BACKUP_DIR:-$HOME/zapp-backups}"
 KEEP_BACKUPS="${ZAPP_BACKUP_KEEP:-14}"

@@ -183,6 +183,7 @@ export function createOpenAICompatibleProvider(providerId: ProviderId): AIProvid
           : `${safeBaseUrl}/chat/completions`;
 
       let response: Response | null = null;
+      let includeStreamOptions = true;
       const timeoutMs = request.timeoutMs ?? 25000;
       for (let attempt = 1; attempt <= 2; attempt++) {
         if (request.signal?.aborted) throw new Error('Generation stopped by user.');
@@ -191,15 +192,19 @@ export function createOpenAICompatibleProvider(providerId: ProviderId): AIProvid
           ? AbortSignal.any([request.signal, timeoutSignal])
           : timeoutSignal;
 
+        const payload: Record<string, unknown> = {
+          model: request.model,
+          messages,
+          stream: true,
+        };
+        if (includeStreamOptions) {
+          payload.stream_options = { include_usage: true };
+        }
+
         const res = await fetch(endpoint, {
           method: 'POST',
           headers,
-          body: JSON.stringify({
-            model: request.model,
-            messages,
-            stream: true,
-            stream_options: { include_usage: true },
-          }),
+          body: JSON.stringify(payload),
           redirect: 'error',
           signal: combinedSignal,
         });
@@ -207,6 +212,15 @@ export function createOpenAICompatibleProvider(providerId: ProviderId): AIProvid
         if (!res.ok) {
           const errText = sanitizeErrorMessage(await res.text());
           const lowerErr = errText.toLowerCase();
+          if (
+            includeStreamOptions &&
+            (res.status === 400 || res.status === 422) &&
+            (lowerErr.includes('stream_options') || lowerErr.includes('include_usage')) &&
+            attempt === 1
+          ) {
+            includeStreamOptions = false;
+            continue;
+          }
           if (
             providerId === 'openrouter' &&
             (res.status === 404 || lowerErr.includes('not found') || lowerErr.includes('deprecated'))

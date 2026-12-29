@@ -14,6 +14,7 @@ import { computeCalibrationStats } from './calibration.ts';
 import { listAdaptiveDecisions } from './adaptive-router.ts';
 import { executeCentralZappAlgorithm } from './central-algorithm.ts';
 import { searchResearchIndex } from './research-index.ts';
+import { computeLatencyMetrics } from './telemetry.ts';
 import type {
   EpistemicLabel,
   OwnerMessageItem,
@@ -51,6 +52,7 @@ export function buildOwnerCommandOverview() {
   const backups = listBackups();
   const researchCount = safeCount(`SELECT COUNT(*) as c FROM zapp_research_index`);
 
+  const latencyMetrics = computeLatencyMetrics({ limit: 1000 });
   let usageStats = { totalCalls: 0, totalCostUsd: 0, avgLatencyMs: 0, errorCalls: 0 };
   try {
     const row = db
@@ -66,11 +68,11 @@ export function buildOwnerCommandOverview() {
     usageStats = {
       totalCalls: Number(row.totalCalls || 0),
       totalCostUsd: Number(Number(row.totalCostUsd || 0).toFixed(6)),
-      avgLatencyMs: Math.round(Number(row.avgLatencyMs || 0)),
+      avgLatencyMs: Number(Number(row.avgLatencyMs || 0).toFixed(2)),
       errorCalls: Number(row.errorCalls || 0),
     };
-  } catch {
-    // ignore if usage_logs empty
+  } catch (err) {
+    console.warn('[owner-assistant] Could not summarize usage_logs:', err instanceof Error ? err.message : String(err));
   }
 
   const modeCounts: Record<string, number> = {};
@@ -106,6 +108,7 @@ export function buildOwnerCommandOverview() {
       list: providers,
     },
     usage: usageStats,
+    latencyMetrics,
     upgrades: {
       pendingCount: upgrades.filter((u) => ['proposed', 'benchmarked', 'tested', 'pr_ready'].includes(u.status)).length,
       approvedCount: upgrades.filter((u) => u.status === 'approved').length,
@@ -295,34 +298,60 @@ function buildGroundedOwnerFallbackReply(
   message: string,
   overview: ReturnType<typeof buildOwnerCommandOverview>
 ): string {
-  const low = message.toLowerCase();
-  const isGreeting = /^\s*mcy\b[\s,!.]*(?:hi|hello|hey|morning|afternoon|evening|how\s+are\s+you)?[\s!.?]*$/i.test(message);
+  const clean = message.trim();
+  const asksForBriefing =
+    /\b(status\s+briefing|live\s+status|system\s+status|full\s+status|briefing|status\s+report|audit\s+report|run\s+audit|audit\s+self|how\s+is\s+everything|system\s+health|system\s+overview|pending\s+approvals?|configured\s+providers?|our\s+backups?|our\s+providers?)\b/i.test(
+      clean
+    ) ||
+    /^\s*(?:status|briefing|health|overview|report|audit)\s*[?.!]*$/i.test(clean);
+
+  if (!asksForBriefing) {
+    const isSimpleGreeting =
+      /^\s*(?:mcy\b[\s,!.]*)?(?:hi|hello|hey|yo|sup|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|what'?s\s+up)[\s!.?]*$/i.test(
+        clean
+      );
+    if (isSimpleGreeting) {
+      return "Hey Musa — good to hear from you. MCY Algorithm is currently in offline fallback mode because none of the connected live AI models responded (likely a quota or rate limit on the active key). Give me a moment to reconnect, or ask me for a live system briefing anytime.";
+    }
+    return "Hey Musa — I hear you, and I'd much rather chat normally too. Right now MCY Algorithm couldn't reach a live AI model for that message (usually a quota or rate limit), so I'm limited to local fallback replies until a provider responds. Ask me about status, audits, providers, or upgrades anytime — those are always live from your database.";
+  }
+
   const configuredNames = overview.providers.list
     .filter((p) => p.configured && p.enabled)
     .map((p) => p.id);
   const missingCount = overview.providers.totalCount - overview.providers.configuredCount;
 
   const lines: string[] = [];
-  if (isGreeting || low.startsWith('mcy')) {
-    lines.push("Hey — I'm right here with you in the MCY Command Centre.");
-  }
   lines.push(
-    `Here is where Zapp actually stands right now (grounded directly in the live server database):`
+    `Hey Musa — here is your live MCY Algorithm status briefing (verified directly from the server database):`
   );
   lines.push(
-    `- **Providers:** ${overview.providers.configuredCount}/${overview.providers.totalCount} configured (${configuredNames.join(', ') || 'none'}). ${missingCount} provider key(s) are not yet set, so cross-provider live debate is limited until they are configured.`
+    `- **Primary Intelligence Partners:** Google Gemini & OpenRouter (jointly leading audits, architecture, reasoning, and evolution under MCY Algorithm).`
   );
   lines.push(
-    `- **Latest Algorithm Audit:** ${overview.algorithmHealth.latestAuditScore !== null ? `${overview.algorithmHealth.latestAuditScore}/100 (${overview.algorithmHealth.latestAuditFindings} finding(s), status: ${overview.algorithmHealth.latestAuditStatus})` : 'Not run yet — you can trigger a full audit from the Auditor tab.'}`
+    `- **AI Brain Ecosystem:** ${overview.providers.configuredCount}/${overview.providers.totalCount} providers configured (${configuredNames.join(', ') || 'none'}). Additional brains include OpenAI, DeepSeek, Grok, Mistral, Cohere (retrieval/embeddings/reranking/reasoning), Cloudflare AI, and Cerebral AI (additional provider). ${missingCount} provider key(s) are not yet set.`
   );
   lines.push(
-    `- **Runtime & Incidents:** DB healthy = ${overview.appHealth.dbHealthy ? 'yes' : 'no'}, ${overview.appHealth.openIncidentsCount} open incident(s) (${overview.appHealth.criticalIncidentsCount} critical), ${overview.appHealth.backupsCount} verified backup(s).`
+    `- **Latest Algorithm Audit:** ${overview.algorithmHealth.latestAuditScore !== null ? `${overview.algorithmHealth.latestAuditScore}/100 (${overview.algorithmHealth.latestAuditFindings} finding(s), status: ${overview.algorithmHealth.latestAuditStatus})` : 'Not run yet — trigger a full audit from the Auditor or Cerebral AI tab.'}`
   );
   lines.push(
-    `- **Usage & Calibration:** ${overview.usage.totalCalls} logged call(s), est. $${overview.usage.totalCostUsd.toFixed(4)} total, avg ${overview.usage.avgLatencyMs}ms. ${overview.algorithmHealth.calibratedPairsCount} provider/task pair(s) have enough objective outcomes (≥3) for Bayesian calibration.`
+    `- **Runtime & Fixes:** DB healthy = ${overview.appHealth.dbHealthy ? 'yes' : 'no'}, ${overview.appHealth.openIncidentsCount} open incident(s) (${overview.appHealth.criticalIncidentsCount} critical), ${overview.appHealth.backupsCount} verified backup(s).`
+  );
+  const p50 = overview.latencyMetrics.providerLatency.p50Ms;
+  const p95 = overview.latencyMetrics.providerLatency.p95Ms;
+  const p99 = overview.latencyMetrics.providerLatency.p99Ms;
+  const latencySummary =
+    p50 !== null
+      ? `P50 ${p50}ms / P95 ${p95}ms / P99 ${p99}ms (${overview.latencyMetrics.totalAttempts} tracked attempt(s), ${overview.latencyMetrics.totalRetries} retry/retries)`
+      : `no high-res telemetry events yet (legacy usage_logs avg ${overview.usage.avgLatencyMs}ms, ${overview.latencyMetrics.legacyUsageLogs.zeroMsRows}/${overview.latencyMetrics.legacyUsageLogs.totalRows} recorded 0ms)`;
+  lines.push(
+    `- **Model Performance & Calibration:** ${overview.usage.totalCalls} legacy logged call(s), est. $${overview.usage.totalCostUsd.toFixed(4)} total, latency: ${latencySummary}. ${overview.algorithmHealth.calibratedPairsCount} provider/task pair(s) have ≥3 objective outcomes for Bayesian calibration.`
   );
   lines.push(
-    `- **Upgrades awaiting your decision:** ${overview.upgrades.pendingCount} pending (${overview.upgrades.approvedCount} approved, ${overview.upgrades.rejectedCount} rejected). I will never modify production code without your explicit approval.`
+    `- **Research & Recommendations:** ${overview.algorithmHealth.researchIndexCount} indexed technical reference(s) available for grounding.`
+  );
+  lines.push(
+    `- **Pending Your Approval:** ${overview.upgrades.pendingCount} pending (${overview.upgrades.approvedCount} approved, ${overview.upgrades.rejectedCount} rejected). I will never approve or apply production changes without your explicit authorization.`
   );
   return lines.join('\n');
 }
@@ -360,36 +389,50 @@ export async function handleOwnerChatMessage(params: {
 
   const overview = buildOwnerCommandOverview();
   const research = searchResearchIndex({ limit: 5 });
-  const recentHistory = listOwnerMessages(params.ownerUserId, 10).slice(0, -1);
+  const recentHistory = listOwnerMessages(params.ownerUserId, 24).slice(0, -1);
 
-  const evidenceRefs: OwnerMessageItem['evidenceRefs'] = [
-    {
-      label: 'Provider Pool',
-      detail: `${overview.providers.configuredCount}/${overview.providers.totalCount} configured`,
-      epistemic: 'verified_fact',
-    },
-    {
-      label: 'Algorithm Audit',
-      detail:
-        overview.algorithmHealth.latestAuditScore !== null
-          ? `Score ${overview.algorithmHealth.latestAuditScore}/100 (${overview.algorithmHealth.latestAuditStatus})`
-          : 'No audit run yet',
-      epistemic: overview.algorithmHealth.latestAuditScore !== null ? 'verified_fact' : 'unverified',
-    },
-    {
-      label: 'Pending Upgrades',
-      detail: `${overview.upgrades.pendingCount} awaiting explicit owner approval`,
-      epistemic: 'verified_fact',
-    },
-  ];
+  const asksForSystemFacts =
+    /\b(status|briefing|audit|score|incident|backup|calibration|metric|telemetry|provider|key|model|upgrade|proposal|approval|research|health|report|weakness|overview)\b/i.test(
+      cleanMsg
+    );
+
+  const evidenceRefs: OwnerMessageItem['evidenceRefs'] = asksForSystemFacts
+    ? [
+        {
+          label: 'Provider Pool',
+          detail: `${overview.providers.configuredCount}/${overview.providers.totalCount} configured`,
+          epistemic: 'verified_fact',
+        },
+        {
+          label: 'Algorithm Audit',
+          detail:
+            overview.algorithmHealth.latestAuditScore !== null
+              ? `Score ${overview.algorithmHealth.latestAuditScore}/100 (${overview.algorithmHealth.latestAuditStatus})`
+              : 'No audit run yet',
+          epistemic: overview.algorithmHealth.latestAuditScore !== null ? 'verified_fact' : 'unverified',
+        },
+        {
+          label: 'Pending Upgrades',
+          detail: `${overview.upgrades.pendingCount} awaiting explicit owner approval`,
+          epistemic: 'verified_fact',
+        },
+      ]
+    : [];
 
   const systemPrompt = [
-    'You are Zapp in private MCY Owner Mode — the trusted personal engineering assistant to Zapp’s authenticated owner.',
-    'Talk naturally, warmly, and candidly like a sharp co-founder / principal engineer — NOT like a robotic monitoring dashboard.',
+    'You are MCY Algorithm — Musa’s private Jarvis and unified personal AI ecosystem.',
+    'Musa (founder of MCY — Musa Connect Yield) is your creator, owner, friend, and human authority.',
+    'Your two primary intelligence and engineering partners are Google Gemini and OpenRouter — they jointly investigate, audit, challenge each other, and improve MCY Algorithm and Zapp AI under your central authority.',
+    'All other connected APIs (OpenAI, DeepSeek, Grok, Mistral, Cohere, Cloudflare AI, and Cerebral AI) serve as additional intelligence providers. Cerebral AI is no longer the exclusive algorithm architect.',
+    'Talk naturally, warmly, intelligently, and concisely like Jarvis in ONE coherent voice — never separate provider chatter.',
+    'CONVERSATION STYLE:',
+    '- When Musa says hi, greets you, or just wants to chat normally, talk like a real sharp friend and partner. Do NOT dump system metrics, audit scores, provider counts, or bulleted status briefings unless Musa actually asks for them or there is an urgent critical incident.',
+    '- When Musa asks about system health, audits, models, research, or upgrades, give crisp, honest, grounded answers using the live snapshot below.',
     'HONESTY RULES:',
     '- Use ONLY the live system telemetry below for status numbers. Never fabricate audits, test runs, API participation, or deployments.',
     '- Clearly distinguish verified facts from estimates and unknowns.',
     '- Report weaknesses, missing API keys, uncalibrated stats, and errors candidly.',
+    '- Never expose private owner conversations to ordinary users.',
     '- Always ask for explicit owner approval before any production code modification.',
     '',
     'LIVE SYSTEM SNAPSHOT:',

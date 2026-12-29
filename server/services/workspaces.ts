@@ -1082,27 +1082,31 @@ export function listWorkspaceKnowledge(
   filters: { kind?: string; search?: string; confirmedOnly?: boolean } = {}
 ): WorkspaceKnowledgeRecord[] {
   assertMasterWorkspaceOwnership(userId, workspaceId, { allowArchived: true, allowSuspended: true });
-  const where = ['workspace_id = ?', 'user_id = ?'];
-  const params: Array<string | number> = [workspaceId, userId];
-
-  if (filters.kind && VALID_KNOWLEDGE_KINDS.has(filters.kind as KnowledgeKind)) {
-    where.push('kind = ?');
-    params.push(filters.kind);
-  }
-  if (filters.confirmedOnly) {
-    where.push('is_confirmed = 1');
-  }
-  if (filters.search && filters.search.trim()) {
-    const q = `%${filters.search.trim()}%`;
-    where.push('(title LIKE ? OR content LIKE ? OR tags_json LIKE ?)');
-    params.push(q, q, q);
-  }
+  const kindFilter =
+    filters.kind && VALID_KNOWLEDGE_KINDS.has(filters.kind as KnowledgeKind) ? filters.kind : null;
+  const confirmedOnlyFlag = filters.confirmedOnly ? 1 : 0;
+  const searchLike = filters.search && filters.search.trim() ? `%${filters.search.trim()}%` : null;
 
   const rows = db
     .prepare(
-      `SELECT * FROM workspace_knowledge WHERE ${where.join(' AND ')} ORDER BY is_confirmed DESC, updated_at DESC LIMIT 200`
+      `SELECT * FROM workspace_knowledge
+       WHERE workspace_id = ? AND user_id = ?
+         AND (? IS NULL OR kind = ?)
+         AND (? = 0 OR is_confirmed = 1)
+         AND (? IS NULL OR (title LIKE ? OR content LIKE ? OR tags_json LIKE ?))
+       ORDER BY is_confirmed DESC, updated_at DESC LIMIT 200`
     )
-    .all(...params) as Array<{
+    .all(
+      workspaceId,
+      userId,
+      kindFilter,
+      kindFilter,
+      confirmedOnlyFlag,
+      searchLike,
+      searchLike,
+      searchLike,
+      searchLike
+    ) as Array<{
     id: string;
     workspace_id: string;
     user_id: string;
@@ -1317,18 +1321,15 @@ export function listWorkspaceFiles(
   search?: string
 ): WorkspaceFileRecord[] {
   assertMasterWorkspaceOwnership(userId, workspaceId, { allowArchived: true, allowSuspended: true });
-  const where = ['workspace_id = ?', 'user_id = ?'];
-  const params: Array<string> = [workspaceId, userId];
-  if (search && search.trim()) {
-    where.push('(filename LIKE ? OR summary LIKE ? OR category LIKE ?)');
-    const q = `%${search.trim()}%`;
-    params.push(q, q, q);
-  }
+  const searchLike = search && search.trim() ? `%${search.trim()}%` : null;
   const rows = db
     .prepare(
-      `SELECT * FROM workspace_files WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT 200`
+      `SELECT * FROM workspace_files
+       WHERE workspace_id = ? AND user_id = ?
+         AND (? IS NULL OR (filename LIKE ? OR summary LIKE ? OR category LIKE ?))
+       ORDER BY created_at DESC LIMIT 200`
     )
-    .all(...params) as Array<{
+    .all(workspaceId, userId, searchLike, searchLike, searchLike, searchLike) as Array<{
     id: string;
     workspace_id: string;
     user_id: string;

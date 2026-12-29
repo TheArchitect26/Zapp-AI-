@@ -20,8 +20,17 @@ import {
 import {
   runTargetedTechnicalResearch,
   searchResearchIndex,
+  syncResearchIndexFromKnowledgeNetwork,
   upsertResearchEntry,
 } from '../intelligence/research-index.ts';
+import { computeLatencyMetrics } from '../intelligence/telemetry.ts';
+import { getIndependentSystemScorecard } from '../intelligence/scorecard.ts';
+import {
+  createAndVerifyBackup,
+  isBackupEncryptionConfigured,
+  listBackups,
+  verifyAndRestoreBackupToTemp,
+} from '../services/backup.ts';
 import {
   decideReproducibleExperiment,
   getContradictions,
@@ -47,6 +56,56 @@ import {
   recordDeploymentEvent,
   runDeepHealthCheck,
 } from '../services/deployment.ts';
+import {
+  buildCerebralOverview,
+  computeCerebralPredictionMetrics,
+  decideCerebralImprovement,
+  evaluateProviderEcosystem,
+  getCerebralApiStatus,
+  getFullArchitectureMap,
+  handleCerebralChatMessage,
+  listAuthorizedSourceFiles,
+  listCerebralBridgeLogs,
+  listCerebralImprovements,
+  listCerebralMemory,
+  listCerebralMessages,
+  listCerebralNotifications,
+  listCerebralPredictions,
+  markCerebralNotificationRead,
+  proposeCerebralImprovement,
+  readAuthorizedSourceFile,
+  recordCerebralMemory,
+  recordCerebralPrediction,
+  requestCerebralAnalysis,
+  resolveCerebralPrediction,
+  rollbackCerebralImprovement,
+  runFullCerebralArchitectureAudit,
+  runGeminiCerebralCollaboration,
+  scanCodeForDefects,
+  searchAuthorizedCode,
+  searchCerebralMemory,
+  testImprovementInIsolation,
+  verifyCerebralApiAuth,
+} from '../cerebral/index.ts';
+import { discoverAllProviderModels } from '../ai/model-discovery.ts';
+import {
+  getPartnerEcosystemStatus,
+  inspectCodeForPartner,
+  reviewProposalWithPartners,
+  runJointArchitectureAudit,
+  runPrimaryPartnerCollaboration,
+} from '../intelligence/partners.ts';
+import { listZciSessions, runCollectiveIntelligence } from '../collective/engine.ts';
+import { recordAuditLog } from '../services/audit-service.ts';
+import type { McyTaskTier } from '../../shared/mcy.ts';
+import type { McyPartnerId } from '../../shared/mcy-partners.ts';
+import type { ZciMode } from '../../shared/collective.ts';
+import type {
+  CerebralBridgeRequestType,
+  CerebralLifecycleStatus,
+  CerebralMemoryCategory,
+  CerebralPatchOperation,
+} from '../../shared/cerebral.ts';
 import type { CalibrationEvidenceType, IntelligenceMode } from '../../shared/intelligence.ts';
 import type {
   KnowledgeConnectorId,
@@ -266,6 +325,106 @@ export function createOwnerRouter(
     } catch (err) {
       res.status(httpStatus(err, 500)).json({
         error: redactSecretsInText(err instanceof Error ? err.message : 'Technical research failed.'),
+      });
+    }
+  });
+
+  router.post('/owner/research/sync-zkn', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as { syncConnectors?: boolean };
+    let connectorSyncSummary: unknown = null;
+    try {
+      if (body.syncConnectors) {
+        connectorSyncSummary = await runScheduledKnowledgeSync({ force: true });
+      }
+      const bridge = syncResearchIndexFromKnowledgeNetwork();
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'owner.research.sync_zkn',
+        resourceType: 'research_index',
+        status: 'success',
+        details: {
+          syncConnectors: Boolean(body.syncConnectors),
+          syncedCount: bridge.syncedCount,
+          zknDocumentsFound: bridge.zknDocumentsFound,
+        },
+      });
+      res.json({ bridge, connectorSyncSummary });
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'ZKN research bridge failed.'),
+      });
+    }
+  });
+
+  router.get('/owner/telemetry/latency', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const limit = Number(req.query.limit || 1000);
+    const providerId = req.query.providerId ? String(req.query.providerId) : undefined;
+    res.json(computeLatencyMetrics({ limit, providerId }));
+  });
+
+  router.get('/owner/scorecard', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+    res.json(getIndependentSystemScorecard());
+  });
+
+  router.get('/owner/backups', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+    res.json({
+      encryptionConfigured: isBackupEncryptionConfigured(),
+      backups: listBackups(),
+    });
+  });
+
+  router.post('/owner/backups/run', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`owner-backup:${user.id}`, 4, 60_000)) {
+      res.status(429).json({ error: 'Backup rate limit reached. Wait briefly before triggering another backup.' });
+      return;
+    }
+    try {
+      const result = await createAndVerifyBackup(user.email || user.id);
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'owner.backup.create_and_verify',
+        resourceType: 'backup',
+        resourceId: result.backup.id,
+        status: result.verification.ok ? 'success' : 'failed',
+        details: {
+          encrypted: result.backup.encrypted,
+          sizeBytes: result.backup.sizeBytes,
+          sha256: result.backup.sha256,
+          prunedCount: result.pruned.prunedIds.length,
+        },
+      });
+      res.status(result.verification.ok ? 201 : 500).json(result);
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Backup creation failed.'),
+      });
+    }
+  });
+
+  router.post('/owner/backups/:id/verify', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    try {
+      const result = verifyAndRestoreBackupToTemp(String(req.params.id || ''));
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'owner.backup.verify',
+        resourceType: 'backup',
+        resourceId: result.backupId,
+        status: result.ok ? 'success' : 'failed',
+        details: { checksumMatch: result.checksumMatch, integrityCheck: result.integrityCheck },
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(httpStatus(err, 404)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Backup verification failed.'),
       });
     }
   });
@@ -683,6 +842,639 @@ export function createOwnerRouter(
     } catch (err) {
       res.status(httpStatus(err, 400)).json({
         error: redactSecretsInText(err instanceof Error ? err.message : 'Failed to record deployment event.'),
+      });
+    }
+  });
+
+  // ==================== CEREBRAL AI — AUTONOMOUS ALGORITHM ARCHITECT (OWNER ONLY) ====================
+
+  router.get('/owner/cerebral/overview', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+    try {
+      res.json(buildCerebralOverview());
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Failed to load Cerebral overview.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/status', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+    res.json({ apiStatus: getCerebralApiStatus() });
+  });
+
+  router.post('/owner/cerebral/status/verify', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const user = req.user!;
+      const status = await verifyCerebralApiAuth();
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'cerebral.api.verify',
+        resourceType: 'cerebral_api',
+        status: status.ok ? 'success' : 'failed',
+        details: { configured: status.configured, endpointHost: status.endpointHost, model: status.model },
+      });
+      res.json({ apiStatus: status });
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Cerebral verification failed.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/messages', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 60)));
+    res.json({ messages: listCerebralMessages(user.id, limit) });
+  });
+
+  router.post('/owner/cerebral/chat', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const message = String((req.body || {}).message || '').trim();
+    if (!message) {
+      res.status(400).json({ error: 'message is required.' });
+      return;
+    }
+    try {
+      const result = await handleCerebralChatMessage({
+        ownerUserId: user.id,
+        ownerEmail: user.email,
+        message,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Cerebral chat failed.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/architecture', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+    res.json({
+      architecture: getFullArchitectureMap(),
+      defects: scanCodeForDefects(),
+    });
+  });
+
+  router.get('/owner/cerebral/code/files', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const subdir = req.query.subdir ? String(req.query.subdir) : undefined;
+      res.json({ files: listAuthorizedSourceFiles(subdir) });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Could not list source files.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/code/read', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const relPath = String(req.query.path || '').trim();
+    if (!relPath) {
+      res.status(400).json({ error: 'path query parameter is required.' });
+      return;
+    }
+    try {
+      const file = readAuthorizedSourceFile(relPath);
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'cerebral.code.read',
+        resourceType: 'source_file',
+        resourceId: file.filePath,
+        status: 'success',
+        details: { lineCount: file.lineCount, redacted: file.redacted },
+      });
+      res.json({ file });
+    } catch (err) {
+      res.status(httpStatus(err, 403)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Access denied.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/code/search', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const q = String(req.query.q || '').trim();
+    res.json({ matches: searchAuthorizedCode(q, 40) });
+  });
+
+  router.post('/owner/cerebral/audit', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    try {
+      const report = await runFullCerebralArchitectureAudit({
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+      });
+      res.json(report);
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Cerebral audit failed.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/improvements', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const status = req.query.status ? (String(req.query.status) as CerebralLifecycleStatus) : undefined;
+    res.json({ improvements: listCerebralImprovements({ status, limit: 60 }) });
+  });
+
+  router.post('/owner/cerebral/improvements', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as {
+      title?: string;
+      category?: string;
+      findingRef?: string;
+      rootCause?: string;
+      rationale?: string;
+      targetFiles?: string[];
+      patches?: CerebralPatchOperation[];
+      diffSummary?: string;
+      benchmarkBefore?: Record<string, number>;
+    };
+    try {
+      const record = proposeCerebralImprovement({
+        title: body.title || '',
+        category: body.category,
+        findingRef: body.findingRef,
+        rootCause: body.rootCause || '',
+        rationale: body.rationale,
+        targetFiles: body.targetFiles,
+        patches: body.patches,
+        diffSummary: body.diffSummary,
+        benchmarkBefore: body.benchmarkBefore,
+        proposedBy: 'cerebral',
+        actorUserId: user.id,
+        actorEmail: user.email,
+      });
+      res.status(201).json({ improvement: record });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Failed to create improvement proposal.'),
+      });
+    }
+  });
+
+  router.post('/owner/cerebral/improvements/:id/test', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    try {
+      const record = await testImprovementInIsolation(String(req.params.id), {
+        actorUserId: user.id,
+        actorEmail: user.email,
+      });
+      res.json({ improvement: record });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Isolated test failed.'),
+      });
+    }
+  });
+
+  router.post('/owner/cerebral/improvements/:id/decide', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as { decision?: 'approved' | 'rejected' | 'rolled_back'; note?: string };
+    if (!body.decision || !['approved', 'rejected', 'rolled_back'].includes(body.decision)) {
+      res.status(400).json({ error: 'decision must be approved, rejected, or rolled_back.' });
+      return;
+    }
+    try {
+      const record = decideCerebralImprovement(
+        String(req.params.id),
+        { id: user.id, email: user.email, role: user.role, type: 'human_admin' },
+        body.decision,
+        body.note || ''
+      );
+      res.json({ improvement: record });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Failed to record decision.'),
+      });
+    }
+  });
+
+  router.post('/owner/cerebral/improvements/:id/rollback', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const reason = String((req.body || {}).reason || 'Rolled back by owner').trim();
+    try {
+      const record = rollbackCerebralImprovement(
+        String(req.params.id),
+        { id: user.id, email: user.email, role: user.role, type: 'human_admin' },
+        reason
+      );
+      res.json({ improvement: record });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Rollback failed.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/predictions', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const domain = req.query.domain ? String(req.query.domain) : undefined;
+    res.json({
+      predictions: listCerebralPredictions({ domain, limit: 60 }),
+      metrics: computeCerebralPredictionMetrics(domain),
+    });
+  });
+
+  router.post('/owner/cerebral/predictions', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as {
+      domain?: string;
+      subject?: string;
+      predictedOutcome?: string;
+      predictedProbability?: number;
+      supportingEvidence?: string[];
+      assumptions?: string[];
+      uncertaintyNote?: string;
+      predictedValue?: number | null;
+    };
+    try {
+      const prediction = recordCerebralPrediction({
+        domain: body.domain,
+        subject: body.subject || '',
+        predictedOutcome: body.predictedOutcome || '',
+        predictedProbability: Number(body.predictedProbability ?? 0.5),
+        supportingEvidence: body.supportingEvidence,
+        assumptions: body.assumptions,
+        uncertaintyNote: body.uncertaintyNote,
+        predictedValue: body.predictedValue,
+      });
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'cerebral.prediction.record',
+        resourceType: 'cerebral_prediction',
+        resourceId: prediction.id,
+        status: 'success',
+        details: { domain: prediction.domain, probability: prediction.predictedProbability },
+      });
+      res.status(201).json({ prediction });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Failed to record prediction.'),
+      });
+    }
+  });
+
+  router.post('/owner/cerebral/predictions/:id/resolve', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as { actualOutcome?: 0 | 1; actualValue?: number | null; outcomeNotes?: string };
+    try {
+      const prediction = resolveCerebralPrediction({
+        id: String(req.params.id),
+        actualOutcome: Number(body.actualOutcome) === 1 ? 1 : 0,
+        actualValue: body.actualValue,
+        outcomeNotes: body.outcomeNotes,
+      });
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'cerebral.prediction.resolve',
+        resourceType: 'cerebral_prediction',
+        resourceId: prediction.id,
+        status: 'success',
+        details: { actualOutcome: prediction.actualOutcome, brierError: prediction.brierError },
+      });
+      res.json({ prediction });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Failed to resolve prediction.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/providers/evaluate', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+    res.json({ evaluations: evaluateProviderEcosystem() });
+  });
+
+  router.get('/owner/cerebral/memory', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const q = req.query.q ? String(req.query.q).trim() : '';
+    const category = req.query.category ? (String(req.query.category) as CerebralMemoryCategory) : undefined;
+    res.json({
+      entries: q ? searchCerebralMemory(q, 50) : listCerebralMemory({ category, limit: 60 }),
+    });
+  });
+
+  router.post('/owner/cerebral/memory', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as {
+      category?: CerebralMemoryCategory;
+      title?: string;
+      content?: string;
+      tags?: string[];
+      sourceRef?: string;
+      outcomeStatus?: 'info' | 'succeeded' | 'failed' | 'pending' | 'rolled_back';
+    };
+    try {
+      const entry = recordCerebralMemory({
+        category: body.category || 'lesson',
+        title: body.title || '',
+        content: body.content || '',
+        tags: body.tags,
+        sourceRef: body.sourceRef || user.email,
+        outcomeStatus: body.outcomeStatus,
+      });
+      res.status(201).json({ entry });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Failed to record technical memory.'),
+      });
+    }
+  });
+
+  router.get('/owner/cerebral/notifications', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+    res.json({ notifications: listCerebralNotifications({ limit: 40 }) });
+  });
+
+  router.post('/owner/cerebral/notifications/:id/read', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    res.json({ ok: markCerebralNotificationRead(String(req.params.id)) });
+  });
+
+  router.get('/owner/cerebral/bridge/logs', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+    res.json({ logs: listCerebralBridgeLogs(40) });
+  });
+
+  router.post('/owner/cerebral/bridge/request', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as {
+      requestType?: CerebralBridgeRequestType;
+      summary?: string;
+      context?: Record<string, unknown>;
+    };
+    if (!body.requestType || !body.summary?.trim()) {
+      res.status(400).json({ error: 'requestType and summary are required.' });
+      return;
+    }
+    try {
+      const result = requestCerebralAnalysis({
+        requestType: body.requestType,
+        caller: 'zapp-central-v1',
+        summary: body.summary,
+        context: body.context,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Bridge analysis failed.'),
+      });
+    }
+  });
+
+  // ==================== MCY ALGORITHM — MODEL DISCOVERY, COLLECTIVE LAB & GEMINI COLLAB ====================
+
+  router.get('/owner/models/discover', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res) => {
+    try {
+      res.json(await discoverAllProviderModels({ forceRefresh: false }));
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Model discovery failed.'),
+      });
+    }
+  });
+
+  router.post('/owner/models/discover', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    try {
+      const report = await discoverAllProviderModels({ forceRefresh: true });
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'mcy.models.discover',
+        resourceType: 'provider_models',
+        status: 'success',
+        details: {
+          totalProviders: report.totalProviders,
+          configuredProviders: report.configuredProviders,
+          liveDiscoveredProviders: report.liveDiscoveredProviders,
+          totalModelsDiscovered: report.totalModelsDiscovered,
+        },
+      });
+      res.json(report);
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Force model discovery failed.'),
+      });
+    }
+  });
+
+  router.get('/owner/collective/sessions', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit || 15)));
+    res.json({ sessions: listZciSessions(user.id, true, limit) });
+  });
+
+  router.post('/owner/collective/run', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as {
+      question?: string;
+      mode?: ZciMode;
+      includeCerebral?: boolean;
+      budgetUsd?: number;
+      enableWebSearch?: boolean;
+    };
+    const question = String(body.question || '').trim();
+    if (!question) {
+      res.status(400).json({ error: 'question is required.' });
+      return;
+    }
+    try {
+      const session = await runCollectiveIntelligence(
+        {
+          userId: user.id,
+          question,
+          mode: body.mode || 'full_collective',
+          budgetUsd: body.budgetUsd,
+          enableWebSearch: body.enableWebSearch,
+        },
+        {
+          includeCerebral: body.includeCerebral !== false,
+        }
+      );
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'mcy.collective.run',
+        resourceType: 'zci_session',
+        resourceId: session.id,
+        status: session.status === 'failed' ? 'failed' : 'success',
+        details: {
+          mode: session.mode,
+          roundsCompleted: session.roundsCompleted,
+          providersCount: session.participatingProviders.length,
+          disagreementLevel: session.disagreementLevel,
+          includeCerebral: body.includeCerebral !== false,
+        },
+      });
+      res.json({ session });
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Collective debate failed.'),
+      });
+    }
+  });
+
+  router.post('/owner/cerebral/gemini-collaborate', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as {
+      topic?: string;
+      taskTier?: McyTaskTier;
+      codeContext?: string;
+    };
+    const topic = String(body.topic || '').trim();
+    if (!topic) {
+      res.status(400).json({ error: 'topic is required.' });
+      return;
+    }
+    try {
+      const result = await runGeminiCerebralCollaboration({
+        topic,
+        taskTier: body.taskTier || 'deep_reasoning',
+        codeContext: body.codeContext,
+      });
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'mcy.gemini_cerebral.collaborate',
+        resourceType: 'cerebral_collab',
+        resourceId: result.id,
+        status: 'success',
+        details: {
+          taskTier: result.taskTier,
+          geminiModel: result.geminiModelUsed,
+          geminiLive: result.geminiIsLiveApi,
+          cerebralLive: result.cerebralIsLiveApi,
+        },
+      });
+      res.json({ result });
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Gemini-Cerebral collaboration failed.'),
+      });
+    }
+  });
+
+  // ==================== MCY ALGORITHM — PRIMARY PARTNERS (GEMINI + OPENROUTER) ====================
+
+  router.get('/owner/partners/status', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const forceRefresh = req.query.refresh === '1';
+      res.json(await getPartnerEcosystemStatus({ forceRefresh }));
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Failed to load partner status.'),
+      });
+    }
+  });
+
+  router.post('/owner/partners/collaborate', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as {
+      topic?: string;
+      taskTier?: McyTaskTier;
+      targetFiles?: string[];
+      includeCodeContext?: boolean;
+    };
+    const topic = String(body.topic || '').trim();
+    if (!topic) {
+      res.status(400).json({ error: 'topic is required.' });
+      return;
+    }
+    try {
+      const result = await runPrimaryPartnerCollaboration({
+        topic,
+        taskTier: body.taskTier || 'deep_reasoning',
+        targetFiles: Array.isArray(body.targetFiles) ? body.targetFiles.slice(0, 4) : undefined,
+        includeCodeContext: body.includeCodeContext !== false,
+      });
+      recordAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'mcy.partners.collaborate',
+        resourceType: 'partner_collab',
+        resourceId: result.id,
+        status: 'success',
+        details: {
+          taskTier: result.taskTier,
+          geminiModel: result.gemini.modelUsed,
+          geminiLive: result.gemini.isLiveApi,
+          openRouterModel: result.openrouter.modelUsed,
+          openRouterLive: result.openrouter.isLiveApi,
+          filesInspected: result.filesInspected.length,
+        },
+      });
+      res.json({ result });
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Partner collaboration failed.'),
+      });
+    }
+  });
+
+  router.post('/owner/partners/audit', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const body = (req.body || {}) as {
+      focus?: string;
+      taskTier?: McyTaskTier;
+      targetFiles?: string[];
+    };
+    try {
+      const report = await runJointArchitectureAudit(
+        { userId: user.id, email: user.email, role: user.role },
+        {
+          focus: body.focus,
+          taskTier: body.taskTier || 'deep_reasoning',
+          targetFiles: Array.isArray(body.targetFiles) ? body.targetFiles.slice(0, 4) : undefined,
+        }
+      );
+      res.json(report);
+    } catch (err) {
+      res.status(httpStatus(err, 500)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Joint partner audit failed.'),
+      });
+    }
+  });
+
+  router.get('/owner/partners/code/read', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const partner = String(req.query.partner || '').trim().toLowerCase() as McyPartnerId;
+    const relPath = String(req.query.path || '').trim();
+    if (!relPath) {
+      res.status(400).json({ error: 'path query parameter is required.' });
+      return;
+    }
+    try {
+      const out = inspectCodeForPartner(partner, relPath, {
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+      });
+      res.json(out);
+    } catch (err) {
+      res.status(httpStatus(err, 403)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Authorized code inspection denied.'),
+      });
+    }
+  });
+
+  router.post('/owner/partners/proposals/:id/review', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    try {
+      const review = await reviewProposalWithPartners(
+        String(req.params.id),
+        { userId: user.id, email: user.email, role: user.role }
+      );
+      res.json({ review });
+    } catch (err) {
+      res.status(httpStatus(err, 400)).json({
+        error: redactSecretsInText(err instanceof Error ? err.message : 'Proposal partner review failed.'),
       });
     }
   });

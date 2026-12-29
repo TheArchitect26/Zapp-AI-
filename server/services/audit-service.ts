@@ -89,37 +89,46 @@ export function listAuditLogs(filters?: {
   limit?: number;
   offset?: number;
 }): { logs: Array<Omit<AuditLogEntry, 'details_json'> & { details: Record<string, unknown> | null }>; total: number } {
-  const where: string[] = [];
-  const params: Array<string | number> = [];
-
-  if (filters?.action) {
-    where.push(`action LIKE ?`);
-    params.push(`%${filters.action.trim()}%`);
-  }
-  if (filters?.resourceType) {
-    where.push(`resource_type = ?`);
-    params.push(filters.resourceType.trim());
-  }
-  if (filters?.status && ['success', 'denied', 'failed'].includes(filters.status)) {
-    where.push(`status = ?`);
-    params.push(filters.status);
-  }
-  if (filters?.actorUserId) {
-    where.push(`actor_user_id = ?`);
-    params.push(filters.actorUserId.trim());
-  }
-
-  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const actionLike = filters?.action?.trim() ? `%${filters.action.trim()}%` : null;
+  const resourceType = filters?.resourceType?.trim() || null;
+  const status = filters?.status && ['success', 'denied', 'failed'].includes(filters.status) ? filters.status : null;
+  const actorUserId = filters?.actorUserId?.trim() || null;
   const limit = Math.max(1, Math.min(200, Number(filters?.limit || 50)));
   const offset = Math.max(0, Number(filters?.offset || 0));
 
   const totalRow = db
-    .prepare(`SELECT COUNT(*) as total FROM admin_audit_logs ${whereSql}`)
-    .get(...params) as { total: number };
+    .prepare(
+      `SELECT COUNT(*) as total FROM admin_audit_logs
+       WHERE (? IS NULL OR action LIKE ?)
+         AND (? IS NULL OR resource_type = ?)
+         AND (? IS NULL OR status = ?)
+         AND (? IS NULL OR actor_user_id = ?)`
+    )
+    .get(actionLike, actionLike, resourceType, resourceType, status, status, actorUserId, actorUserId) as {
+    total: number;
+  };
 
   const rows = db
-    .prepare(`SELECT * FROM admin_audit_logs ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-    .all(...params, limit, offset) as AuditLogEntry[];
+    .prepare(
+      `SELECT * FROM admin_audit_logs
+       WHERE (? IS NULL OR action LIKE ?)
+         AND (? IS NULL OR resource_type = ?)
+         AND (? IS NULL OR status = ?)
+         AND (? IS NULL OR actor_user_id = ?)
+       ORDER BY created_at DESC LIMIT ? OFFSET ?`
+    )
+    .all(
+      actionLike,
+      actionLike,
+      resourceType,
+      resourceType,
+      status,
+      status,
+      actorUserId,
+      actorUserId,
+      limit,
+      offset
+    ) as AuditLogEntry[];
 
   const logs = rows.map((row) => {
     let details: Record<string, unknown> | null = null;

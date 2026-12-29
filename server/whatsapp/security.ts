@@ -37,6 +37,9 @@ export function verifyWebhookChallenge(params: {
   if (params.mode !== 'subscribe' || !params.verifyToken || !params.challenge) {
     return { ok: false, statusCode: 400, body: 'Invalid webhook verification parameters.' };
   }
+  if (params.challenge.length > 256 || !/^[\x20-\x7E]+$/.test(params.challenge)) {
+    return { ok: false, statusCode: 400, body: 'Invalid webhook challenge format.' };
+  }
   if (!safeTimingEqual(params.verifyToken, params.expectedVerifyToken)) {
     return { ok: false, statusCode: 403, body: 'Webhook verification token mismatch.' };
   }

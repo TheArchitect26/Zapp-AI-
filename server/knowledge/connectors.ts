@@ -147,7 +147,7 @@ const defaultSafeFetch: SafeFetchFn = async (url, init) => {
   res.headers.forEach((v, k) => {
     headersObj[k.toLowerCase()] = v;
   });
-  const bodyText = (await res.text()).slice(0, 2_000_000);
+  const bodyText = (await res.text()).slice(0, 8_000_000);
   return {
     ok: res.status >= 200 && res.status < 300,
     status: res.status,

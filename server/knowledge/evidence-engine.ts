@@ -315,29 +315,31 @@ export function listEvidence(filters?: {
   resolutionStatus?: EvidenceRecord['resolutionStatus'];
   limit?: number;
 }): EvidenceRecord[] {
-  const where: string[] = [];
-  const args: unknown[] = [];
-  if (filters?.domain) {
-    where.push('domain = ?');
-    args.push(filters.domain);
-  }
-  if (filters?.evidenceClass) {
-    where.push('evidence_class = ?');
-    args.push(filters.evidenceClass);
-  }
-  if (filters?.topicKey) {
-    where.push('topic_key = ?');
-    args.push(normalizeTopicKey(filters.topicKey));
-  }
-  if (filters?.resolutionStatus) {
-    where.push('resolution_status = ?');
-    args.push(filters.resolutionStatus);
-  }
-  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const domain = filters?.domain || null;
+  const evidenceClass = filters?.evidenceClass || null;
+  const topicKey = filters?.topicKey ? normalizeTopicKey(filters.topicKey) : null;
+  const resolutionStatus = filters?.resolutionStatus || null;
   const safeLimit = Math.max(1, Math.min(200, filters?.limit ?? 60));
   const rows = db
-    .prepare(`SELECT * FROM zkn_evidence_ledger ${whereSql} ORDER BY updated_at DESC LIMIT ?`)
-    .all(...args, safeLimit) as Array<Record<string, unknown>>;
+    .prepare(
+      `SELECT * FROM zkn_evidence_ledger
+       WHERE (? IS NULL OR domain = ?)
+         AND (? IS NULL OR evidence_class = ?)
+         AND (? IS NULL OR topic_key = ?)
+         AND (? IS NULL OR resolution_status = ?)
+       ORDER BY updated_at DESC LIMIT ?`
+    )
+    .all(
+      domain,
+      domain,
+      evidenceClass,
+      evidenceClass,
+      topicKey,
+      topicKey,
+      resolutionStatus,
+      resolutionStatus,
+      safeLimit
+    ) as Array<Record<string, unknown>>;
   return rows.map(mapEvidenceRow);
 }
 

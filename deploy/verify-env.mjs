@@ -39,12 +39,23 @@ const REQUIRED_PROD = [
 ];
 
 const OPTIONAL = [
+  'BACKUP_ENCRYPTION_KEY',
   'DEEPSEEK_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
   'OPENROUTER_API_KEY',
   'GROQ_API_KEY',
   'GROK_API_KEY',
+  'CLOUDFLARE_API_TOKEN',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'COHERE_API_KEY',
+  'MISTRAL_API_KEY',
+  'AZURE_FOUNDRY_API_KEY',
+  'QWEN_API_KEY',
+  'LLAMA_API_KEY',
+  'CEREBRAL_API_KEY',
+  'TAVILY_API_KEY',
+  'SERPER_API_KEY',
   'GITHUB_TOKEN',
   'NVD_API_KEY',
   'SEMANTIC_SCHOLAR_API_KEY',
@@ -52,7 +63,11 @@ const OPTIONAL = [
   'HF_TOKEN',
   'STACKEXCHANGE_KEY',
   'PAYSTACK_SECRET_KEY',
+  'PAYMENT_WEBHOOK_SECRET',
   'WHATSAPP_ACCESS_TOKEN',
+  'WHATSAPP_APP_SECRET',
+  'WHATSAPP_VERIFY_TOKEN',
+  'ELEVENLABS_API_KEY',
   'RESEND_API_KEY',
   'SANDBOX_WORKER_TOKEN',
   'INTEGRATION_ENCRYPTION_KEY',
@@ -70,6 +85,15 @@ if (sessionSecret && sessionSecret.length < 32) {
 const appUrl = getVal('APP_URL');
 if (mode === 'production' && appUrl && !appUrl.startsWith('https://')) {
   warnings.push('APP_URL should use https:// in production.');
+}
+if (mode === 'production' && !getVal('BACKUP_ENCRYPTION_KEY')) {
+  warnings.push('BACKUP_ENCRYPTION_KEY is not set; automated SQLite backups will be stored unencrypted.');
+}
+if (getVal('WHATSAPP_ACCESS_TOKEN') && !getVal('WHATSAPP_APP_SECRET')) {
+  warnings.push('WHATSAPP_ACCESS_TOKEN is set without WHATSAPP_APP_SECRET; webhook POST verification will fail closed (503).');
+}
+if (getVal('CLOUDFLARE_API_TOKEN') && !getVal('CLOUDFLARE_ACCOUNT_ID')) {
+  warnings.push('CLOUDFLARE_API_TOKEN is set without CLOUDFLARE_ACCOUNT_ID; Cloudflare Workers AI calls will fail.');
 }
 
 console.log(

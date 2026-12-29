@@ -164,11 +164,11 @@ function mapPlanRow(row: RawPlanRow): SubscriptionPlanRecord {
 }
 
 export function getAllPlans(includeInactive = false): SubscriptionPlanRecord[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM subscription_plans ${includeInactive ? '' : 'WHERE is_active = 1 '}ORDER BY sort_order ASC`
-    )
-    .all() as RawPlanRow[];
+  const rows = (
+    includeInactive
+      ? db.prepare(`SELECT * FROM subscription_plans ORDER BY sort_order ASC`).all()
+      : db.prepare(`SELECT * FROM subscription_plans WHERE is_active = 1 ORDER BY sort_order ASC`).all()
+  ) as RawPlanRow[];
   return rows.map(mapPlanRow);
 }
 
@@ -197,9 +197,11 @@ interface RawTopupRow {
 }
 
 export function getAllTopupPackages(includeInactive = false): TopupPackageRecord[] {
-  const rows = db
-    .prepare(`SELECT * FROM topup_packages ${includeInactive ? '' : 'WHERE is_active = 1 '}ORDER BY sort_order ASC`)
-    .all() as RawTopupRow[];
+  const rows = (
+    includeInactive
+      ? db.prepare(`SELECT * FROM topup_packages ORDER BY sort_order ASC`).all()
+      : db.prepare(`SELECT * FROM topup_packages WHERE is_active = 1 ORDER BY sort_order ASC`).all()
+  ) as RawTopupRow[];
   return rows.map((r) => ({
     ...r,
     price_zar: Number(r.price_zar),

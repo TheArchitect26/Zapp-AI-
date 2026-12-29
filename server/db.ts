@@ -2022,6 +2022,118 @@ function initDatabaseInner(): void {
       deployed_at TEXT NOT NULL
     );
 
+    -- ==================== CEREBRAL AI (AUTONOMOUS ALGORITHM ARCHITECT) ====================
+
+    CREATE TABLE IF NOT EXISTS cerebral_messages (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK (role IN ('owner', 'cerebral')),
+      content TEXT NOT NULL,
+      model_used TEXT NOT NULL DEFAULT '',
+      is_live_api INTEGER NOT NULL DEFAULT 0,
+      is_fallback INTEGER NOT NULL DEFAULT 0,
+      context_tags_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cerebral_improvements (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'optimization',
+      finding_ref TEXT NOT NULL DEFAULT '',
+      root_cause TEXT NOT NULL,
+      rationale TEXT NOT NULL DEFAULT '',
+      risk_tier TEXT NOT NULL CHECK (risk_tier IN ('low', 'medium', 'high')),
+      requires_owner_approval INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL CHECK (status IN (
+        'proposed', 'analyzing', 'patched', 'testing', 'tested',
+        'awaiting_approval', 'approved', 'rejected', 'deployed',
+        'rolled_back', 'failed_tests'
+      )),
+      target_files_json TEXT NOT NULL DEFAULT '[]',
+      patches_json TEXT NOT NULL DEFAULT '[]',
+      diff_summary TEXT NOT NULL DEFAULT '',
+      snapshots_json TEXT NOT NULL DEFAULT '[]',
+      test_results_json TEXT,
+      benchmark_before_json TEXT NOT NULL DEFAULT '{}',
+      benchmark_after_json TEXT NOT NULL DEFAULT '{}',
+      prior_failure_warning TEXT,
+      version_tag TEXT NOT NULL DEFAULT '',
+      proposed_by TEXT NOT NULL DEFAULT 'cerebral',
+      approved_by TEXT,
+      approved_at TEXT,
+      decision_note TEXT NOT NULL DEFAULT '',
+      deployed_at TEXT,
+      rolled_back_at TEXT,
+      rollback_reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cerebral_memory (
+      id TEXT PRIMARY KEY,
+      category TEXT NOT NULL CHECK (category IN (
+        'audit', 'bug', 'repair', 'optimization', 'failed_experiment',
+        'benchmark', 'architecture_decision', 'approved_improvement',
+        'open_problem', 'lesson'
+      )),
+      outcome_status TEXT NOT NULL DEFAULT 'info' CHECK (outcome_status IN (
+        'info', 'succeeded', 'failed', 'pending', 'rolled_back'
+      )),
+      fingerprint TEXT NOT NULL,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      source_ref TEXT NOT NULL DEFAULT '',
+      confidence REAL NOT NULL DEFAULT 0.8 CHECK (confidence >= 0 AND confidence <= 1),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cerebral_predictions (
+      id TEXT PRIMARY KEY,
+      domain TEXT NOT NULL DEFAULT 'algorithm',
+      subject TEXT NOT NULL,
+      predicted_outcome TEXT NOT NULL,
+      predicted_probability REAL NOT NULL CHECK (predicted_probability > 0 AND predicted_probability < 1),
+      binary_target INTEGER NOT NULL DEFAULT 1 CHECK (binary_target IN (0, 1)),
+      supporting_evidence_json TEXT NOT NULL DEFAULT '[]',
+      assumptions_json TEXT NOT NULL DEFAULT '[]',
+      uncertainty_note TEXT NOT NULL DEFAULT '',
+      historical_baseline REAL,
+      actual_outcome INTEGER CHECK (actual_outcome IS NULL OR actual_outcome IN (0, 1)),
+      actual_value REAL,
+      predicted_value REAL,
+      outcome_notes TEXT NOT NULL DEFAULT '',
+      brier_error REAL,
+      log_loss_error REAL,
+      created_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS cerebral_notifications (
+      id TEXT PRIMARY KEY,
+      severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'high', 'critical')),
+      category TEXT NOT NULL CHECK (category IN (
+        'audit', 'test_failure', 'security', 'improvement', 'rollback', 'prediction'
+      )),
+      title TEXT NOT NULL,
+      detail TEXT NOT NULL,
+      source_ref TEXT NOT NULL DEFAULT '',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cerebral_bridge_logs (
+      id TEXT PRIMARY KEY,
+      request_type TEXT NOT NULL,
+      caller TEXT NOT NULL DEFAULT 'zapp-central-v1',
+      summary TEXT NOT NULL,
+      result_summary TEXT NOT NULL DEFAULT '',
+      recommendations_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_zapp_decisions_created ON zapp_decision_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_zapp_decisions_mode ON zapp_decision_logs(primary_mode, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_zapp_calibration_prov_task ON zapp_calibration_outcomes(provider_id, task_type, created_at DESC);
@@ -2035,6 +2147,13 @@ function initDatabaseInner(): void {
     CREATE INDEX IF NOT EXISTS idx_zkn_experiments_status ON zkn_experiments(owner_status, verdict, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_zkn_sync_logs_conn ON zkn_sync_logs(connector_id, synced_at DESC);
     CREATE INDEX IF NOT EXISTS idx_zapp_deployments_at ON zapp_deployments(deployed_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cerebral_msgs_owner ON cerebral_messages(owner_user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cerebral_improvements_status ON cerebral_improvements(status, risk_tier, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cerebral_memory_fp ON cerebral_memory(fingerprint, outcome_status);
+    CREATE INDEX IF NOT EXISTS idx_cerebral_memory_cat ON cerebral_memory(category, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cerebral_predictions_domain ON cerebral_predictions(domain, resolved_at, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cerebral_notifs_read ON cerebral_notifications(is_read, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cerebral_bridge_created ON cerebral_bridge_logs(created_at DESC);
   `);
 
   db.prepare(
@@ -2043,6 +2162,15 @@ function initDatabaseInner(): void {
   ).run(
     '2026-12-28-zkn-cicd-v1',
     'Idempotent Knowledge Network, deployment tracking, and schema migration tables',
+    new Date().toISOString()
+  );
+
+  db.prepare(
+    `INSERT OR IGNORE INTO zapp_schema_migrations (version, description, applied_at, backward_compatible)
+     VALUES (?, ?, ?, 1)`
+  ).run(
+    '2026-12-29-cerebral-ai-v1',
+    'Cerebral AI architect tables: messages, improvements, memory, predictions, notifications, bridge logs',
     new Date().toISOString()
   );
 

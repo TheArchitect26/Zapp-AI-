@@ -179,28 +179,20 @@ export function searchResearchIndex(filters?: {
   category?: string;
   limit?: number;
 }): ResearchIndexEntry[] {
-  const where: string[] = [];
-  const params: Array<string | number> = [];
-
-  if (filters?.category && filters.category.trim()) {
-    where.push('category = ?');
-    params.push(filters.category.trim());
-  }
-  if (filters?.query && filters.query.trim()) {
-    const like = `%${filters.query.trim()}%`;
-    where.push('(topic LIKE ? OR title LIKE ? OR summary LIKE ? OR source_url LIKE ?)');
-    params.push(like, like, like, like);
-  }
-  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const category = filters?.category?.trim() || null;
+  const q = filters?.query?.trim();
+  const like = q ? `%${q}%` : null;
   const limit = Math.max(1, Math.min(100, Number(filters?.limit || 30)));
   const rows = db
     .prepare(
-      `SELECT * FROM zapp_research_index ${whereSql}
+      `SELECT * FROM zapp_research_index
+       WHERE (? IS NULL OR category = ?)
+         AND (? IS NULL OR (topic LIKE ? OR title LIKE ? OR summary LIKE ? OR source_url LIKE ?))
        ORDER BY CASE reliability_tier WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END ASC,
                 updated_at DESC
        LIMIT ?`
     )
-    .all(...params, limit) as Array<Record<string, unknown>>;
+    .all(category, category, like, like, like, like, like, limit) as Array<Record<string, unknown>>;
 
   return rows.map(mapResearchRow);
 }
@@ -263,3 +255,162 @@ export async function runTargetedTechnicalResearch(params: {
     note: `Indexed ${indexed.length} accessible source(s). Paywalled books and inaccessible sites were not claimed or fabricated.`,
   };
 }
+
+/**
+ * Bridges existing Zapp Technical Knowledge Network (zkn_documents + zkn_sources)
+ * into zapp_research_index without creating duplicate connectors or fabricating papers.
+ */
+export function syncResearchIndexFromKnowledgeNetwork(): {
+  connectorsRegistered: number;
+  zknDocumentsFound: number;
+  evidenceLedgerCount: number;
+  syncedCount: number;
+  skippedCount: number;
+  errors: string[];
+  honestyNote: string;
+} {
+  let connectorsRegistered = 0;
+  let evidenceLedgerCount = 0;
+  try {
+    const c = db.prepare(`SELECT COUNT(*) as cnt FROM zkn_sources`).get() as { cnt: number };
+    connectorsRegistered = Number(c?.cnt || 0);
+  } catch (err) {
+    console.warn('[research-index] Could not count zkn_sources:', err instanceof Error ? err.message : String(err));
+  }
+  try {
+    const e = db.prepare(`SELECT COUNT(*) as cnt FROM zkn_evidence_ledger`).get() as { cnt: number };
+    evidenceLedgerCount = Number(e?.cnt || 0);
+  } catch (err) {
+    console.warn('[research-index] Could not count zkn_evidence_ledger:', err instanceof Error ? err.message : String(err));
+  }
+
+  let docs: Array<{
+    id: string;
+    connector_id: string;
+    domain: string;
+    title: string;
+    summary: string;
+    original_url: string;
+    published_at: string | null;
+    licence_id: string | null;
+    attribution_text: string | null;
+    freshness_status: string | null;
+    trust_score: number | null;
+    base_trust_score: number | null;
+    source_type: string | null;
+    is_unverified_community: number | null;
+  }> = [];
+
+  try {
+    docs = db
+      .prepare(
+        `SELECT
+           d.id,
+           d.connector_id,
+           d.domain,
+           d.title,
+           d.summary,
+           d.original_url,
+           d.published_at,
+           d.licence_id,
+           d.attribution_text,
+           d.freshness_status,
+           d.trust_score,
+           d.is_unverified_community,
+           COALESCE(d.source_type, s.source_type) AS source_type,
+           s.base_trust_score
+         FROM zkn_documents d
+         LEFT JOIN zkn_sources s ON s.id = d.connector_id
+         ORDER BY d.updated_at DESC
+         LIMIT 500`
+      )
+      .all() as typeof docs;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      connectorsRegistered,
+      zknDocumentsFound: 0,
+      evidenceLedgerCount,
+      syncedCount: 0,
+      skippedCount: 0,
+      errors: [msg],
+      honestyNote: `Failed to read zkn_documents: ${msg}`,
+    };
+  }
+
+  let syncedCount = 0;
+  let skippedCount = 0;
+  const errors: string[] = [];
+
+  for (const d of docs) {
+    if (!d.original_url || !isSafeHttpUrl(d.original_url)) {
+      skippedCount += 1;
+      continue;
+    }
+    const score = Number(d.trust_score ?? d.base_trust_score ?? 0);
+    const reliabilityTier: ResearchIndexEntry['reliabilityTier'] = d.is_unverified_community
+      ? 'unverified'
+      : score >= 0.8
+      ? 'high'
+      : score >= 0.55
+      ? 'medium'
+      : score > 0
+      ? 'low'
+      : classifySource(d.original_url).reliabilityTier;
+
+    const srcTypeRaw = String(d.source_type || '').toLowerCase();
+    const sourceType: ResearchIndexEntry['sourceType'] =
+      srcTypeRaw.includes('academic') || srcTypeRaw.includes('paper')
+        ? 'academic'
+        : srcTypeRaw.includes('security') || srcTypeRaw.includes('advisory') || srcTypeRaw.includes('standard')
+        ? 'standard'
+        : srcTypeRaw.includes('docs')
+        ? 'official_docs'
+        : srcTypeRaw.includes('repo') || srcTypeRaw.includes('github')
+        ? 'github'
+        : classifySource(d.original_url).sourceType;
+
+    const summaryParts = [
+      String(d.summary || '').trim(),
+      d.attribution_text ? `Attribution: ${d.attribution_text}` : '',
+      d.freshness_status && d.freshness_status !== 'fresh' ? `[Freshness: ${d.freshness_status}]` : '',
+    ].filter(Boolean);
+
+    try {
+      upsertResearchEntry({
+        topic: String(d.domain || d.connector_id || 'technical_knowledge').slice(0, 120),
+        category: String(d.domain || 'ai_engineering').slice(0, 60),
+        title: String(d.title || d.connector_id),
+        sourceUrl: d.original_url,
+        sourceType,
+        publishedAt: String(d.published_at || ''),
+        versionTag: String(d.licence_id || d.connector_id || '').slice(0, 40),
+        reliabilityTier,
+        summary: summaryParts.join(' | ').slice(0, 800),
+        verifiedBy: `zkn:${d.connector_id}`,
+      });
+      syncedCount += 1;
+    } catch (err) {
+      skippedCount += 1;
+      if (errors.length < 10) {
+        errors.push(`${d.connector_id}:${d.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  const honestyNote =
+    docs.length === 0
+      ? `${connectorsRegistered} ZKN connector(s) are registered and ${evidenceLedgerCount} evidence ledger record(s) exist, but 0 documents have been synced into zkn_documents yet. Run live connector sync when outbound network access is available.`
+      : `Synced ${syncedCount}/${docs.length} verified ZKN document(s) into zapp_research_index across ${connectorsRegistered} registered connector(s).`;
+
+  return {
+    connectorsRegistered,
+    zknDocumentsFound: docs.length,
+    evidenceLedgerCount,
+    syncedCount,
+    skippedCount,
+    errors,
+    honestyNote,
+  };
+}
+

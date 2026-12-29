@@ -471,24 +471,19 @@ export function listWorkspaceTasks(
   filters: { status?: string; search?: string } = {}
 ): WorkspaceTaskRecord[] {
   assertMasterWorkspaceOwnership(userId, workspaceId, { allowArchived: true, allowSuspended: true });
-  const where = ['workspace_id = ?', 'user_id = ?'];
-  const params: Array<string> = [workspaceId, userId];
-
-  if (filters.status && VALID_STATUSES.has(filters.status as WorkspaceTaskStatus)) {
-    where.push('status = ?');
-    params.push(filters.status);
-  }
-  if (filters.search && filters.search.trim()) {
-    where.push('(title LIKE ? OR description LIKE ?)');
-    const q = `%${filters.search.trim()}%`;
-    params.push(q, q);
-  }
+  const statusFilter =
+    filters.status && VALID_STATUSES.has(filters.status as WorkspaceTaskStatus) ? filters.status : null;
+  const searchLike = filters.search && filters.search.trim() ? `%${filters.search.trim()}%` : null;
 
   const rows = db
     .prepare(
-      `SELECT * FROM workspace_tasks WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT 200`
+      `SELECT * FROM workspace_tasks
+       WHERE workspace_id = ? AND user_id = ?
+         AND (? IS NULL OR status = ?)
+         AND (? IS NULL OR (title LIKE ? OR description LIKE ?))
+       ORDER BY created_at DESC LIMIT 200`
     )
-    .all(...params) as RawWorkspaceTaskRow[];
+    .all(workspaceId, userId, statusFilter, statusFilter, searchLike, searchLike, searchLike) as RawWorkspaceTaskRow[];
   return rows.map(mapTaskRow);
 }
 
