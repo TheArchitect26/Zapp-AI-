@@ -14,12 +14,13 @@
     --zapp-brand-ring: rgba(31, 111, 255, 0.32);
 
     /* Light Theme Semantic Surface & Text Tokens (>= 4.5:1 contrast) */
-    --zapp-bg-canvas: #f8fafc;
+    --zapp-bg-canvas: #fafafb;
     --zapp-bg-surface: #ffffff;
-    --zapp-bg-elevated: #f1f5f9;
+    --zapp-bg-elevated: #f2f3f6;
     --zapp-bg-sheet: #ffffff;
-    --zapp-border: #e2e8f0;
-    --zapp-border-strong: #cbd5e1;
+    --zapp-bg-user-bubble: #eceef2;
+    --zapp-border: #e4e4ea;
+    --zapp-border-strong: #d1d5de;
     --zapp-text-primary: #0f172a;
     --zapp-text-secondary: #475569;
     --zapp-text-muted: #64748b;
@@ -45,19 +46,20 @@
   .dark {
     --zapp-brand: #1f6fff;
     --zapp-brand-hover: #3b82ff;
-    --zapp-brand-tint: rgba(31, 111, 255, 0.16);
-    --zapp-brand-ring: rgba(31, 111, 255, 0.4);
+    --zapp-brand-tint: rgba(31, 111, 255, 0.14);
+    --zapp-brand-ring: rgba(31, 111, 255, 0.36);
 
     /* Dark Theme Semantic Surface & Text Tokens (>= 4.5:1 contrast) */
     --zapp-bg-canvas: #09090b;
-    --zapp-bg-surface: #111115;
-    --zapp-bg-elevated: #18181f;
-    --zapp-bg-sheet: #131318;
-    --zapp-border: #27272f;
-    --zapp-border-strong: #3f3f4a;
+    --zapp-bg-surface: #101014;
+    --zapp-bg-elevated: #17171c;
+    --zapp-bg-sheet: #121217;
+    --zapp-bg-user-bubble: #1f1f27;
+    --zapp-border: #23232c;
+    --zapp-border-strong: #353542;
     --zapp-text-primary: #f4f4f6;
-    --zapp-text-secondary: #b4b4c0;
-    --zapp-text-muted: #9494a3;
+    --zapp-text-secondary: #b2b2c0;
+    --zapp-text-muted: #8b8b9b;
   }
 
   html {
@@ -65,6 +67,7 @@
     scroll-behavior: smooth;
     background-color: var(--zapp-bg-canvas);
     color: var(--zapp-text-primary);
+    -webkit-tap-highlight-color: transparent;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -96,7 +99,7 @@
   }
 }
 
-/* Clean custom scrollbars */
+/* Minimalist scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -107,24 +110,24 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(113, 113, 122, 0.25);
+  background: rgba(113, 113, 122, 0.24);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(113, 113, 122, 0.45);
+  background: rgba(113, 113, 122, 0.42);
 }
 
 /* Markdown prose inside chat messages */
 .zapp-prose {
   font-size: 0.9375rem;
-  line-height: 1.65;
+  line-height: 1.68;
   overflow-wrap: anywhere;
 }
 
 .zapp-prose p {
-  margin-top: 0.5rem;
-  margin-bottom: 0.5rem;
+  margin-top: 0.55rem;
+  margin-bottom: 0.55rem;
 }
 
 .zapp-prose p:first-child {
@@ -141,7 +144,8 @@
 .zapp-prose h4 {
   font-family: var(--font-display);
   font-weight: 600;
-  margin-top: 1.15rem;
+  letter-spacing: -0.015em;
+  margin-top: 1.25rem;
   margin-bottom: 0.45rem;
   line-height: 1.3;
 }
@@ -160,13 +164,13 @@
 .zapp-prose ol { list-style-type: decimal; }
 
 .zapp-prose li {
-  margin: 0.25rem 0;
+  margin: 0.28rem 0;
 }
 
 .zapp-prose blockquote {
   margin: 0.75rem 0;
-  padding: 0.5rem 0.9rem;
-  border-radius: 0.5rem;
+  padding: 0.55rem 0.9rem;
+  border-radius: 0.625rem;
   border: 1px solid rgba(113, 113, 122, 0.22);
   background: rgba(113, 113, 122, 0.06);
 }
@@ -183,7 +187,7 @@
 .zapp-prose th,
 .zapp-prose td {
   border: 1px solid rgba(113, 113, 122, 0.24);
-  padding: 0.45rem 0.7rem;
+  padding: 0.48rem 0.72rem;
   text-align: left;
 }
 
@@ -203,3 +207,13 @@
   border-top: 1px solid rgba(113, 113, 122, 0.22);
   margin: 1rem 0;
 }
+
+/* Crisp dark code syntax tokens */
+.zapp-tok-kw { color: #7aa2f7; }
+.zapp-tok-str { color: #9ece6a; }
+.zapp-tok-num { color: #ff9e64; }
+.zapp-tok-com { color: #6b7280; font-style: italic; }
+.zapp-tok-fn { color: #7dcfff; }
+.zapp-tok-type { color: #bb9af7; }
+.zapp-tok-op { color: #89ddff; }
+

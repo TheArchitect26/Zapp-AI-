@@ -8,6 +8,7 @@ import { CollectiveDebateView } from './components/CollectiveDebateView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { OwnerCommandCentre } from './components/OwnerCommandCentre';
 import { ProjectsView } from './components/ProjectsView';
+import { SavedKnowledgeModal } from './components/SavedKnowledgeModal';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar, type WorkspaceSection } from './components/Sidebar';
 import { SubscriptionView } from './components/SubscriptionView';
@@ -81,6 +82,8 @@ export default function App() {
 
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [personaProfile, setPersonaProfile] = useState<UserPersonaProfile | null>(null);
+  const [savedKnowledgeOpen, setSavedKnowledgeOpen] = useState(false);
+  const [externalModelSheetOpen, setExternalModelSheetOpen] = useState(false);
   const hydratedCloudUidRef = useRef<string | null>(null);
 
   // Apply theme class to <html>
@@ -264,6 +267,28 @@ export default function App() {
     [searchQuery, showArchived]
   );
 
+  const handleRenameConversation = useCallback(
+    async (id: string, newTitle: string) => {
+      const res = await api.updateConversation(id, { title: newTitle });
+      if (auth.currentUser?.emailVerified) syncConversationToCloud(res.conversation).catch(() => {});
+      await handleRefreshConversations(activeConversation?.id === id ? id : undefined);
+    },
+    [activeConversation?.id, handleRefreshConversations]
+  );
+
+  const handleRefreshMemories = useCallback(async () => {
+    const res = await api.getMemories();
+    const currentIds = new Set(res.memories.map((m) => m.id));
+    if (auth.currentUser?.emailVerified) {
+      for (const prevMem of memories) {
+        if (!currentIds.has(prevMem.id)) deleteMemoryFromCloud(prevMem.id).catch(() => {});
+      }
+      for (const m of res.memories) syncMemoryToCloud(m).catch(() => {});
+    }
+    setMemories(res.memories);
+    if (res.personaProfile) setPersonaProfile(res.personaProfile);
+  }, [memories]);
+
   const handleNewChat = () => {
     setActiveConversation(null);
     setActiveProject(null);
@@ -323,7 +348,7 @@ export default function App() {
 
   if (!authChecked) {
     return (
-      <div className="min-h-[100dvh] flex items-center justify-center bg-zinc-50 dark:bg-[#09090B] text-zinc-500 text-sm">
+      <div className="min-h-[100dvh] flex items-center justify-center bg-[#FAFAFB] dark:bg-[#09090B] text-zinc-500 text-sm">
         Loading Zapp AI...
       </div>
     );
@@ -348,7 +373,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-[100dvh] w-full overflow-hidden bg-zinc-50 dark:bg-[#09090B]">
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-[#FAFAFB] dark:bg-[#09090B]">
       <OfflineIndicator />
       <Sidebar
         user={user}
@@ -362,11 +387,7 @@ export default function App() {
         onToggleArchived={() => setShowArchived((v) => !v)}
         onNewChat={handleNewChat}
         onSelectConversation={handleSelectConversation}
-        onRenameConversation={async (id, newTitle) => {
-          const res = await api.updateConversation(id, { title: newTitle });
-          if (auth.currentUser?.emailVerified) syncConversationToCloud(res.conversation).catch(() => {});
-          await handleRefreshConversations(activeConversation?.id === id ? id : undefined);
-        }}
+        onRenameConversation={handleRenameConversation}
         onTogglePin={async (conv) => {
           const res = await api.updateConversation(conv.id, { is_pinned: !Boolean(conv.is_pinned) });
           if (auth.currentUser?.emailVerified) syncConversationToCloud(res.conversation).catch(() => {});
@@ -383,6 +404,12 @@ export default function App() {
           if (auth.currentUser?.emailVerified) deleteConversationFromCloud(id).catch(() => {});
           if (activeConversation?.id === id) setActiveConversation(null);
           await handleRefreshConversations();
+        }}
+        onOpenSavedKnowledge={() => setSavedKnowledgeOpen(true)}
+        savedKnowledgeCount={memories.length}
+        onOpenModelSelector={() => {
+          setActiveSection('chat');
+          setExternalModelSheetOpen(true);
         }}
         onLogout={handleLogout}
         mobileOpen={mobileMenuOpen}
@@ -404,10 +431,16 @@ export default function App() {
           webResearchEnabled={webResearchEnabled}
           memoryFeatureEnabled={memoryFeatureEnabled}
           activeConversation={activeConversation}
+          recentConversations={conversations}
+          onSelectConversation={handleSelectConversation}
+          onStartNewChat={handleNewChat}
+          onRenameConversation={handleRenameConversation}
           activeProject={activeProject}
           activeTool={activeTool}
           selectedPreset={selectedPreset}
           onChangePreset={setSelectedPreset}
+          externalModelSheetOpen={externalModelSheetOpen}
+          onCloseExternalModelSheet={() => setExternalModelSheetOpen(false)}
           workspaces={workspaces}
           agents={agents}
           selectedWorkspaceId={selectedWorkspaceId}
@@ -528,18 +561,7 @@ export default function App() {
           memories={memories}
           personaProfile={personaProfile}
           onPersonaProfileUpdated={setPersonaProfile}
-          onRefreshMemories={async () => {
-            const res = await api.getMemories();
-            const currentIds = new Set(res.memories.map((m) => m.id));
-            if (auth.currentUser?.emailVerified) {
-              for (const prevMem of memories) {
-                if (!currentIds.has(prevMem.id)) deleteMemoryFromCloud(prevMem.id).catch(() => {});
-              }
-              for (const m of res.memories) syncMemoryToCloud(m).catch(() => {});
-            }
-            setMemories(res.memories);
-            if (res.personaProfile) setPersonaProfile(res.personaProfile);
-          }}
+          onRefreshMemories={handleRefreshMemories}
         />
       )}
 
@@ -565,6 +587,15 @@ export default function App() {
           }}
         />
       )}
+
+      <SavedKnowledgeModal
+        open={savedKnowledgeOpen}
+        onClose={() => setSavedKnowledgeOpen(false)}
+        memories={memories}
+        memoryEnabled={Boolean(user.memory_enabled)}
+        onRefreshMemories={handleRefreshMemories}
+        onOpenSettings={() => setActiveSection('settings')}
+      />
     </div>
   );
 }

@@ -80,6 +80,53 @@ export function getProviderCatalog(): Array<ProviderConfig & { configured: boole
   }));
 }
 
+const OPENROUTER_BRIDGEABLE_PROVIDERS = new Set<string>([
+  'openai',
+  'anthropic',
+  'deepseek',
+  'grok',
+  'mistral',
+  'qwen',
+  'llama',
+  'cohere',
+]);
+
+export function getProviderDiagnostics(
+  provider: ProviderConfig & { configured: boolean },
+  openRouterReady?: boolean
+): {
+  requiredEnvVars: string[];
+  missingEnvVars: string[];
+  status: 'ready' | 'unconfigured' | 'disabled';
+  openRouterBridgeAvailable: boolean;
+} {
+  const requiredEnvVars: string[] = [provider.env_var_name];
+  if (provider.id === 'cloudflare') {
+    requiredEnvVars.push('CLOUDFLARE_ACCOUNT_ID');
+  }
+
+  const missingEnvVars = requiredEnvVars.filter((envName) => !isProviderKeyConfigured(envName));
+  if (provider.id === 'foundry' && !(provider.base_url && provider.base_url.trim())) {
+    missingEnvVars.push('AZURE_FOUNDRY_BASE_URL');
+  }
+
+  const status: 'ready' | 'unconfigured' | 'disabled' = !provider.configured
+    ? 'unconfigured'
+    : provider.is_enabled
+    ? 'ready'
+    : 'disabled';
+
+  return {
+    requiredEnvVars,
+    missingEnvVars,
+    status,
+    openRouterBridgeAvailable:
+      Boolean(openRouterReady) &&
+      !provider.configured &&
+      OPENROUTER_BRIDGEABLE_PROVIDERS.has(provider.id),
+  };
+}
+
 export function getRoutingPresets(): RoutingPreset[] {
   return db.prepare(`SELECT * FROM model_routing ORDER BY preset_id ASC`).all() as RoutingPreset[];
 }

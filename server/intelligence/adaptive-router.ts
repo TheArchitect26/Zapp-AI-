@@ -4,7 +4,7 @@ import { redactSecretsInText } from '../tools/security.ts';
 import type { AdaptiveRoutingDecision, IntelligenceMode } from '../../shared/intelligence.ts';
 
 const GREETING_RE =
-  /^(?:hi|hello|hey|yo|sup|howzit|sawubona|molo|dumela|good\s+(?:morning|afternoon|evening)|what'?s\s+up|how\s+are\s+you|how\s+is\s+it\s+going|thanks|thank\s+you|cheers|bye|goodbye)(?:\s+zapp)?[\s!.?,]*$/i;
+  /^(?:hi|hello|hey|yo|sup|howzit|sawubona|sanibonani|molo|molweni|dumela|dumelang|khotso|goeie\s+(?:more|môre|middag|aand)|good\s+(?:morning|afternoon|evening)|what'?s\s+up|how\s+are\s+you|how\s+is\s+it\s+going|unjani(?:\s+namhlanje)?|o\s+phela\s+jwang|o\s+tsogile\s+jang|thanks|thank\s+you|siyabonga|enkosi|dankie|cheers|bye|goodbye)(?:[\s,]+(?:zapp|friend|mate|there))?[\s!.?,]*$/i;
 const SIMPLE_CHAT_RE =
   /^(?:how\s+are\s+you|what\s+is\s+your\s+name|who\s+are\s+you|tell\s+me\s+a\s+joke|chat\s+with\s+me|let'?s\s+talk|nice\s+to\s+meet\s+you|i'?m\s+(?:good|fine|great|tired|bored)|thank\s+you\s+so\s+much)[\s!.?,]*$/i;
 const QUICK_LOOKUP_RE =
@@ -12,15 +12,42 @@ const QUICK_LOOKUP_RE =
 const OWNER_PREFIX_RE = /^\s*mcy\b/i;
 
 const RESEARCH_INTENT_RE =
-  /\b(research|latest|current|today|2025|2026|recent|news|sources?|citations?|verify|fact[- ]?check|documentation|papers?|arxiv|benchmark(?:s)?|regulations?|legislation|popia|sars|cipc|etenders?|exchange\s+rate|market\s+update|look\s+up|search\s+the\s+web)\b/gi;
+  /\b(research|latest|current|today|202[5-9]|2030|recent|news|sources?|citations?|verify|fact[- ]?check|documentation|papers?|arxiv|benchmark(?:s)?|regulations?|legislation|popia|sars|cipc|etenders?|nersa|sarb|exchange\s+rate|market\s+update|look\s+up|search\s+the\s+web)\b/gi;
 const TECHNICAL_INTENT_RE =
-  /\b(code|coding|bug|debug|refactor|algorithm|typescript|javascript|python|sql|postgres|sqlite|api|endpoint|schema|docker|react|express|compile|lint|unit\s+test|integration\s+test|stack\s+trace|vulnerability|xss|csrf|ssrf|owasp|security\s+audit|architecture|pipeline|database|query|regex|optimize|performance\s+bottleneck)\b/gi;
+  /\b(code|coding|bug|debug|refactor|algorithm|typescript|javascript|python|rust|sql|postgres|sqlite|api|endpoint|schema|docker|react|express|compile|lint|unit\s+test|integration\s+test|stack\s+trace|vulnerability|xss|csrf|ssrf|owasp|security\s+audit|architecture|pipeline|database|query|regex|performance\s+bottleneck|cve-\d+|ransomware|phishing|zero[- ]day|malware|firewall|jwt|rbac|incident\s+containment|lateral\s+movement|threat\s+model)\b/gi;
 const COLLECTIVE_INTENT_RE =
   /\b(audit\s+this|deep\s+review|compare\s+(?:multiple|competing|approaches|architectures|models)|debate|challenge\s+(?:my|this)|second\s+opinion|multi[- ]?model|collective|pros?\s+and\s+cons?\s+of|prove|derive|rigorous(?:ly)?|stress[- ]?test|critique|evaluate\s+whether|trade[- ]?offs?|root\s+cause)\b/gi;
 const MATH_INTENT_RE =
-  /\b(equation|integral|derivative|theorem|proof|matrix|probability|statistical|statistics|bayesian|regression|variance|calculus|algebra|combinatorics|optimization|simulate|monte\s+carlo|brier\s+score|calibration|sharpe|drawdown|formula|solve\s+for)\b/gi;
+  /\b(equation|integral|derivative|theorem|proof|matrix|probability|statistical|statistics|bayesian|regression|variance|discriminant|calculus|algebra|combinatorics|simulation|carnot|monte\s+carlo|brier\s+score|calibration|sharpe|drawdown|formula|solve\s+for|compound\s+return)\b/gi;
 const BUSINESS_PROF_RE =
   /\b(business\s+plan|strategy|strategic|financial|finance|revenue|margin|unit\s+economics|pricing|investor|pitch|contract|compliance|proposal|tender|forecast|budget|cash\s+flow|kpi|roi|executive|report|board\s+memo|risk\s+assessment|go[- ]?to[- ]?market)\b/gi;
+const HEALTHCARE_LEGAL_RE =
+  /\b(symptom|chest\s+tightness|hypertension|medication|dosage|ibuprofen|blood\s+thinner|diagnosis|clinical\s+triage|patient|prescription|lease\s+termination|clause|liability|lawsuit|dismissed|disciplinary\s+hearing|ccma|lra|bcea|statutory|attorney|legal\s+(?:advice|dispute)|medical\s+(?:advice|guidance)|remedies)\b/gi;
+const EMOTIONAL_SUPPORT_RE =
+  /\b(overwhelmed|burned?\s*out|burnout|anxious|anxiety|depressed|grief|grieving|lost\s+(?:an?\s+important\s+)?(?:family|loved|friend|parent|job|client)|discouraged|lonely|heartbroken|panic|stressing\s+me\s+out|need\s+someone\s+to\s+listen|hopeless|feel\s+defeated)\b/gi;
+const LOGISTICS_FLEET_RE =
+  /\b(fleet|dispatch|cold[- ]chain|truck|refrigerated|payload|delivery\s+window|fuel\s+stop|driver\s+rest|rtms|corridor|logistics|freight|shipment|route\s+optimization)\b/gi;
+const CUSTOMER_SERVICE_RE =
+  /\b(customer\s+support|customer\s+service|de-?escalat|sla\s+breach|ticket\s*#|billing\s+charge|refund\s+delay|churn\s+risk|onboarding\s+failure|compensation\s+options)\b/gi;
+const SA_MULTILINGUAL_RE =
+  /\b(sawubona|sanibonani|unjani|namhlanje|ngicela|ungisize|chaza|kabanzi|kusho\s+ukuthini|siyabonga|molo|molweni|ndicela|uncedo|cacisa|kuthetha\s+ukuthini|enkosi|hallo|goeie\s+(?:more|môre|middag|aand)|help\s+my\s+met|hoe\s+gaan|wat\s+is\s+die|verduidelik|asseblief|dankie|wat\s+beteken|dumela|dumelang|khotso|ke\s+kopa|thuso|hlalosa|tlhalosa|leboha|leboga|phela\s+jwang|tsogile\s+jang|isizulu|isixhosa|afrikaans|sesotho|setswana)\b/gi;
+
+function detectAmbiguousOrContradictory(text: string): string | null {
+  const t = text.toLowerCase();
+  if (
+    (/\b(?:one[- ]sentence|1[- ]sentence|single[- ]sentence)\b/.test(t) && /\b(?:1[05]-page|20-page|comprehensive\s+\d+-page|exhaustive\s+book)\b/.test(t)) ||
+    (/\b(?:strictly\s+offline\s+sqlite|zero\s+database|no\s+database)\b/.test(t) && /\b(?:postgresql|pl\/pgsql|stored\s+procedures|sqlite)\b/.test(t) && /\b(?:zero\s+database|no\s+database|postgresql)\b/.test(t)) ||
+    (/\bpython\s+only\b/.test(t) && /\bpurely\s+in\s+rust\s+without\s+python\b/.test(t)) ||
+    (/\bwithout\s+using\b/.test(t) && /\bmust\s+use\b/.test(t))
+  ) {
+    return 'contradictory-constraints';
+  }
+  const stripped = t.replace(/\s*\([^)]*\)/g, '').trim();
+  if (/^(?:fix|do|check|change|update|handle|run)\s+(?:it|this|that)(?:\s+(?:now|please|fast)){0,3}[\s.!]*$/i.test(stripped)) {
+    return 'ambiguous-underspecified';
+  }
+  return null;
+}
 
 function countHits(text: string, re: RegExp): number {
   const m = text.match(re);
@@ -53,6 +80,12 @@ export function classifyAdaptiveIntent(params: {
   const collectiveHits = countHits(normalized, COLLECTIVE_INTENT_RE);
   const mathHits = countHits(normalized, MATH_INTENT_RE);
   const businessHits = countHits(normalized, BUSINESS_PROF_RE);
+  const healthLegalHits = countHits(normalized, HEALTHCARE_LEGAL_RE);
+  const emotionalHits = countHits(normalized, EMOTIONAL_SUPPORT_RE);
+  const logisticsHits = countHits(normalized, LOGISTICS_FLEET_RE);
+  const customerServiceHits = countHits(normalized, CUSTOMER_SERVICE_RE);
+  const multilingualHits = countHits(normalized, SA_MULTILINGUAL_RE);
+  const ambiguitySignal = detectAmbiguousOrContradictory(normalized);
   const hasCodeFence = /```[\s\S]*?```/.test(raw);
   const wordCount = normalized ? normalized.split(/\s+/).length : 0;
   const questionMarks = (normalized.match(/\?/g) || []).length;
@@ -67,6 +100,28 @@ export function classifyAdaptiveIntent(params: {
   let confidenceBasis: AdaptiveRoutingDecision['confidenceBasis'] = 'heuristic_intent';
   let rationale = '';
 
+  if (multilingualHits >= 1) {
+    signals.push('multilingual-sa-language');
+  }
+  if (healthLegalHits >= 1) {
+    signals.push('high-stakes-medical-or-legal');
+  }
+  if (emotionalHits >= 1) {
+    signals.push('emotional-support');
+  }
+  if (logisticsHits >= 1) {
+    signals.push('logistics-fleet');
+  }
+  if (customerServiceHits >= 1) {
+    signals.push('customer-service');
+  }
+  if (ambiguitySignal) {
+    signals.push(ambiguitySignal);
+  }
+
+  // Detect pure greetings even with benign trailing parenthetical tags like "(isiZulu #sim-0)"
+  const greetingCore = normalized.replace(/\s*\([^)]{1,40}\)\s*[?!.]*$/, '').trim();
+
   if (ownerAuthorized) {
     primaryMode = 'owner_mode';
     combinedModes.add('owner_mode');
@@ -79,7 +134,16 @@ export function classifyAdaptiveIntent(params: {
     confidence = 1.0;
     confidenceBasis = 'rbac_verified';
     rationale = 'Authenticated administrator initiated MCY owner assistant mode.';
-  } else if (GREETING_RE.test(normalized) || SIMPLE_CHAT_RE.test(normalized)) {
+  } else if (emotionalHits >= 1 && technicalHits === 0 && mathHits === 0) {
+    primaryMode = 'friendly';
+    combinedModes.add('friendly');
+    complexity = 'medium';
+    estimatedCostTier = 'minimal';
+    requiresWebVerification = false;
+    requiresMultiModel = false;
+    confidence = 0.88;
+    rationale = 'Emotional or personal stress check-in; routed to empathetic warm single-pass support without debate or search overhead.';
+  } else if (GREETING_RE.test(normalized) || GREETING_RE.test(greetingCore) || SIMPLE_CHAT_RE.test(normalized)) {
     primaryMode = 'friendly';
     combinedModes.add('friendly');
     complexity = 'trivial';
@@ -94,6 +158,8 @@ export function classifyAdaptiveIntent(params: {
     technicalHits === 0 &&
     collectiveHits === 0 &&
     mathHits === 0 &&
+    healthLegalHits === 0 &&
+    !ambiguitySignal &&
     !params.hasAttachments
   ) {
     primaryMode = 'quick_answer';
@@ -110,6 +176,10 @@ export function classifyAdaptiveIntent(params: {
     collectiveHits === 0 &&
     mathHits === 0 &&
     businessHits === 0 &&
+    healthLegalHits === 0 &&
+    logisticsHits === 0 &&
+    customerServiceHits === 0 &&
+    !ambiguitySignal &&
     !params.hasAttachments
   ) {
     primaryMode = 'friendly';
@@ -129,7 +199,14 @@ export function classifyAdaptiveIntent(params: {
       combinedModes.add('technical');
       signals.push(`technical:${technicalHits}${hasCodeFence ? '+fence' : ''}`);
     }
-    if (mathHits >= 1 || businessHits >= 1 || params.hasAttachments) {
+    if (
+      mathHits >= 1 ||
+      businessHits >= 1 ||
+      healthLegalHits >= 1 ||
+      logisticsHits >= 1 ||
+      customerServiceHits >= 1 ||
+      params.hasAttachments
+    ) {
       combinedModes.add('professional');
       if (mathHits >= 1) signals.push(`math:${mathHits}`);
       if (businessHits >= 1) signals.push(`business:${businessHits}`);
@@ -159,6 +236,13 @@ export function classifyAdaptiveIntent(params: {
       estimatedCostTier = requiresMultiModel ? 'moderate' : 'low';
       confidence = Math.min(0.92, 0.68 + researchHits * 0.08);
       rationale = 'Query requests current facts, sources, or verification; live research and source verification activated.';
+    } else if (logisticsHits >= 2 && technicalHits === 0) {
+      primaryMode = 'professional';
+      requiresMultiModel = false;
+      complexity = wordCount >= 45 ? 'high' : 'medium';
+      estimatedCostTier = 'low';
+      confidence = 0.84;
+      rationale = 'Logistics and fleet operations workflow; routed to structured operational planning.';
     } else if (technicalHits >= 1 || hasCodeFence) {
       primaryMode = 'technical';
       requiresMultiModel = technicalHits >= 4 || (technicalHits >= 2 && mathHits >= 1);
@@ -166,13 +250,31 @@ export function classifyAdaptiveIntent(params: {
       estimatedCostTier = requiresMultiModel ? 'moderate' : 'low';
       confidence = Math.min(0.92, 0.68 + technicalHits * 0.06 + (hasCodeFence ? 0.14 : 0));
       rationale = 'Software engineering or technical problem detected; routed to coding/technical analysis workflow.';
-    } else if (mathHits >= 1 || businessHits >= 1 || params.hasAttachments || wordCount >= 35 || questionMarks >= 2) {
+    } else if (
+      mathHits >= 1 ||
+      businessHits >= 1 ||
+      healthLegalHits >= 1 ||
+      logisticsHits >= 1 ||
+      customerServiceHits >= 1 ||
+      ambiguitySignal !== null ||
+      params.hasAttachments ||
+      wordCount >= 35 ||
+      questionMarks >= 2
+    ) {
       primaryMode = 'professional';
       requiresMultiModel = mathHits >= 2 || businessHits >= 3;
-      complexity = wordCount >= 55 || mathHits >= 2 || businessHits >= 2 ? 'high' : 'medium';
+      complexity =
+        wordCount >= 55 || mathHits >= 2 || businessHits >= 2
+          ? 'high'
+          : 'medium';
       estimatedCostTier = requiresMultiModel ? 'moderate' : 'low';
-      confidence = Math.min(0.88, 0.62 + (mathHits + businessHits) * 0.07 + (params.hasAttachments ? 0.1 : 0));
-      rationale = 'Substantive professional, analytical, or multi-part inquiry; routed to structured reasoning workflow.';
+      confidence = Math.min(
+        0.88,
+        0.64 + (mathHits + businessHits + healthLegalHits + logisticsHits + customerServiceHits) * 0.06 + (params.hasAttachments ? 0.1 : 0)
+      );
+      rationale = ambiguitySignal
+        ? 'Ambiguous or contradictory constraints detected; routed for explicit clarification and honest boundary checks.'
+        : 'Substantive professional, analytical, operational, or high-stakes inquiry; routed to structured reasoning workflow.';
     } else {
       primaryMode = 'quick_answer';
       combinedModes.add('quick_answer');
@@ -191,7 +293,7 @@ export function classifyAdaptiveIntent(params: {
     !ownerAuthorized &&
     (params.historyLength ?? 0) >= 2 &&
     primaryMode === 'quick_answer' &&
-    /\b(why|explain\s+more|go\s+deeper|what\s+about\s+that|can\s+you\s+elaborate)\b/i.test(lower)
+    /\b(why|explain\s+more|go\s+deeper|what\s+about\s+that|can\s+you\s+elaborate|next\s+step)\b/i.test(lower)
   ) {
     primaryMode = 'professional';
     combinedModes.add('professional');

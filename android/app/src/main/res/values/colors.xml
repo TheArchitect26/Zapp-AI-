@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#09090B</color>
+    <color name="colorPrimaryDark">#09090B</color>
+    <color name="colorAccent">#1F6FFF</color>
+    <color name="zappBackgroundDark">#09090B</color>
+    <color name="zappSurfaceDark">#101014</color>
+</resources>

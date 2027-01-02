@@ -45,7 +45,7 @@ const DOMAIN_RULES: Array<{ domain: KnowledgeDomain; re: RegExp }> = [
   { domain: 'ai_agents_orchestration', re: /\b(agent|orchestrat|multi-agent|tool[- ]call|mcp|planner|workflow|collective|routing|debate|critic|judge|self-improv|autonom)\b/i },
   { domain: 'data_scientific_computing', re: /\b(pandas|numpy|scipy|dataframe|csv|time[- ]series|simulation|scientific|forecast|signal|optimization|clustering|pca|anova)\b/i },
   { domain: 'academic_research', re: /\b(arxiv|paper|journal|doi|citation|peer[- ]review|study|meta-analysis|preprint|openalex|semantic scholar|crossref)\b/i },
-  { domain: 'latest_tech_ai', re: /\b(latest|recent|today|new release|2025|2026|announcement|breaking|update|trend|news)\b/i },
+  { domain: 'latest_tech_ai', re: /\b(latest|recent|today|new release|202[5-9]|2030|announcement|breaking|update|trend|news)\b/i },
   { domain: 'software_engineering', re: /\b(code|typescript|javascript|python|node|sqlite|express|react|api|refactor|debug|test|architecture|database|concurrency|performance|latency|algorithm)\b/i },
 ];
 
@@ -82,7 +82,7 @@ export function planKnowledgeRetrieval(query: string): KnowledgeRetrievalPlan {
     domains.includes('cybersecurity_threats') ||
     domains.includes('latest_tech_ai') ||
     domains.includes('oss_dependencies') ||
-    /\b(latest|recent|current|today|new|2026|patch|advisory|cve)\b/i.test(text);
+    /\b(latest|recent|current|today|new|202[6-9]|2030|patch|advisory|cve)\b/i.test(text);
 
   const needsMathComputation =
     domains.includes('mathematics_stats') ||

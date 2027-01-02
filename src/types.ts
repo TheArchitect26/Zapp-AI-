@@ -1,6 +1,8 @@
 import type { AgentDefinition, AgentWorkspace } from '../shared/orchestration';
+import type { ResponseUIEnvelope } from '../shared/response-ui';
 
 export type { AgentDefinition, AgentWorkspace };
+export * from '../shared/response-ui';
 export type UserRole = 'user' | 'admin';
 export type PlanTier = 'free' | 'starter' | 'plus' | 'pro';
 export type LanguageCode = 'en' | 'zu' | 'xh' | 'af' | 'st' | 'tn';
@@ -205,6 +207,7 @@ export interface ChatMessage {
   pasted_contents?: PastedContentItem[];
   orchestration_run_id?: string | null;
   orchestration_run?: OrchestrationRunSnapshot | null;
+  response_ui?: ResponseUIEnvelope | null;
   feedback?: number;
   latency_ms?: number;
   created_at: string;

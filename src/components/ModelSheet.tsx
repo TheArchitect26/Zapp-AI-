@@ -1,8 +1,18 @@
-import { Brain, Check, Code2, Eye, Globe, Lock, X, Zap } from 'lucide-react';
+import { Brain, Check, Code2, Cpu, Eye, Globe, Lock, X, Zap } from 'lucide-react';
 import { useEffect, useRef, useState, type TouchEvent } from 'react';
-import type { ModelPresetInfo, PresetId } from '../types';
+import { api } from '../lib/api';
+import type { ModelPresetInfo, PresetId, ProviderId } from '../types';
 
 export type PublicProfileChoice = 'instant' | 'advanced' | 'research' | 'developer';
+
+export interface AdminProviderOption {
+  id: ProviderId;
+  displayName: string;
+  enabled: boolean;
+  configured: boolean;
+  priority: number;
+  modalities: string[];
+}
 
 export interface ModelSheetProps {
   open: boolean;
@@ -10,6 +20,9 @@ export interface ModelSheetProps {
   presets: ModelPresetInfo[];
   selectedPreset: PresetId;
   selectedProfile?: PublicProfileChoice;
+  isAdmin?: boolean;
+  selectedProviderOverride?: ProviderId | null;
+  onSelectProviderOverride?: (providerId: ProviderId | null, label?: string | null) => void;
   onSelectPreset: (preset: PresetId) => void;
   onSelectProfile?: (profile: PublicProfileChoice, backingPreset: PresetId) => void;
   onOpenBilling: () => void;
@@ -29,7 +42,7 @@ const PUBLIC_PROFILE_OPTIONS: Array<{
     backingPresetId: 'zapp-fast',
     displayName: 'Zapp Instant',
     shortLabel: 'Zapp Instant',
-    oneLine: 'Fast, helpful answers for everyday chat, greetings, and quick explanations.',
+    oneLine: 'Fast, helpful answers for everyday chat, writing, and quick explanations.',
     detailLine: 'Fast · Everyday assistance',
     icon: Zap,
   },
@@ -38,7 +51,7 @@ const PUBLIC_PROFILE_OPTIONS: Array<{
     backingPresetId: 'zapp-reason',
     displayName: 'Zapp Advanced',
     shortLabel: 'Zapp Advanced',
-    oneLine: 'Deeper reasoning, planning, and cross-checked answers for complex questions.',
+    oneLine: 'Deeper reasoning, planning, and cross-checked answers for complex work.',
     detailLine: 'Deep reasoning · Cross-checked',
     icon: Brain,
   },
@@ -97,11 +110,16 @@ export function ModelSheet({
   presets,
   selectedPreset,
   selectedProfile,
+  isAdmin = false,
+  selectedProviderOverride = null,
+  onSelectProviderOverride,
   onSelectPreset,
   onSelectProfile,
   onOpenBilling,
 }: ModelSheetProps) {
   const [dragY, setDragY] = useState(0);
+  const [adminProviders, setAdminProviders] = useState<AdminProviderOption[]>([]);
+  const [loadingProviders, setLoadingProviders] = useState(false);
   const touchStartYRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -115,6 +133,28 @@ export function ModelSheet({
     document.addEventListener('keydown', handleEsc);
     return () => document.removeEventListener('keydown', handleEsc);
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open || !isAdmin) return;
+    let cancelled = false;
+    setLoadingProviders(true);
+    api
+      .getAdminProviders()
+      .then((res) => {
+        if (!cancelled) {
+          setAdminProviders(res.providers || []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAdminProviders([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingProviders(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isAdmin]);
 
   if (!open) return null;
 
@@ -147,6 +187,9 @@ export function ModelSheet({
       touchStartYRef.current = null;
     }
   };
+
+  const readyProviders = adminProviders.filter((p) => p.configured && p.enabled);
+  const unavailableProviders = adminProviders.filter((p) => !p.configured || !p.enabled);
 
   return (
     <div
@@ -184,106 +227,183 @@ export function ModelSheet({
                 Choose Zapp
               </h2>
               <p className="text-[13px] text-[var(--zapp-text-secondary)]">
-                Same intelligence, tailored to what you are working on.
+                Central Zapp Intelligence tailored to your task.
               </p>
             </div>
             <button
               type="button"
               onClick={onClose}
               aria-label="Close model picker"
-              className="inline-flex h-11 w-11 items-center justify-center rounded-xl text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)] active:scale-95 transition-all"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)] active:scale-95 transition-all"
             >
               <X className="h-5 w-5" />
             </button>
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-2.5">
-          {PUBLIC_PROFILE_OPTIONS.map((option) => {
-            const backingInfo = presets.find((p) => p.preset_id === option.backingPresetId);
-            const Icon = option.icon;
-            const isSelected = activeProfile === option.id;
-            const isLocked = backingInfo ? backingInfo.plan_allowed === false : false;
-            const isUnavailable = backingInfo ? !backingInfo.available : false;
+        <div className="flex-1 overflow-y-auto px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5">
+          {/* Zapp Operating Profiles */}
+          <div className="space-y-2.5">
+            {PUBLIC_PROFILE_OPTIONS.map((option) => {
+              const backingInfo = presets.find((p) => p.preset_id === option.backingPresetId);
+              const Icon = option.icon;
+              const isSelected = activeProfile === option.id;
+              const isLocked = backingInfo ? backingInfo.plan_allowed === false : false;
+              const isUnavailable = backingInfo ? !backingInfo.available : false;
 
-            return (
-              <div
-                key={option.id}
-                className={`rounded-2xl border p-4 transition-all duration-150 ${
-                  isSelected
-                    ? 'border-[#1F6FFF] bg-[#1F6FFF]/10 ring-1 ring-[#1F6FFF]/30'
-                    : 'border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] hover:border-[var(--zapp-border-strong)]'
-                } ${isUnavailable ? 'opacity-55' : ''}`}
-              >
-                <button
-                  type="button"
-                  disabled={isUnavailable}
-                  onClick={() => {
-                    if (isLocked) {
-                      onClose();
-                      onOpenBilling();
-                      return;
-                    }
-                    if (onSelectProfile) {
-                      onSelectProfile(option.id, option.backingPresetId);
-                    } else {
-                      onSelectPreset(option.backingPresetId);
-                    }
-                    onClose();
-                  }}
-                  className="flex w-full items-start gap-3.5 text-left active:scale-[0.99] transition-transform disabled:cursor-not-allowed"
+              return (
+                <div
+                  key={option.id}
+                  className={`rounded-2xl border p-3.5 transition-all duration-150 ${
+                    isSelected
+                      ? 'border-[#1F6FFF] bg-[#1F6FFF]/8'
+                      : 'border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] hover:border-[var(--zapp-border-strong)]'
+                  } ${isUnavailable ? 'opacity-55' : ''}`}
                 >
-                  <span
-                    className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
-                      isSelected
-                        ? 'bg-[#1F6FFF] text-white'
-                        : 'bg-[#1F6FFF]/14 text-[#1F6FFF]'
-                    }`}
+                  <button
+                    type="button"
+                    disabled={isUnavailable}
+                    onClick={() => {
+                      if (isLocked) {
+                        onClose();
+                        onOpenBilling();
+                        return;
+                      }
+                      if (onSelectProfile) {
+                        onSelectProfile(option.id, option.backingPresetId);
+                      } else {
+                        onSelectPreset(option.backingPresetId);
+                      }
+                      onClose();
+                    }}
+                    className="flex w-full items-start gap-3 text-left active:scale-[0.99] transition-transform disabled:cursor-not-allowed"
                   >
-                    <Icon className="h-5 w-5" />
-                  </span>
+                    <span
+                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                        isSelected
+                          ? 'bg-[#1F6FFF] text-white'
+                          : 'bg-[#1F6FFF]/12 text-[#1F6FFF]'
+                      }`}
+                    >
+                      <Icon className="h-5 w-5" />
+                    </span>
 
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-[15px] font-semibold text-[var(--zapp-text-primary)]">
-                          {option.displayName}
-                        </span>
-                        {isLocked && (
-                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[12px] font-medium text-amber-400">
-                            <Lock className="h-3 w-3" />
-                            Plus / Pro
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[14px] font-semibold text-[var(--zapp-text-primary)]">
+                            {option.displayName}
                           </span>
-                        )}
-                        {isUnavailable && (
-                          <span className="text-[12px] text-[var(--zapp-text-muted)]">
-                            Unavailable
+                          {isLocked && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-400">
+                              <Lock className="h-3 w-3" />
+                              Plus / Pro
+                            </span>
+                          )}
+                          {isUnavailable && (
+                            <span className="text-[12px] text-[var(--zapp-text-muted)]">
+                              Unavailable
+                            </span>
+                          )}
+                        </div>
+
+                        {isSelected && (
+                          <span
+                            aria-label="Selected model"
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#1F6FFF] text-white"
+                          >
+                            <Check className="h-3.5 w-3.5 stroke-[2.5]" />
                           </span>
                         )}
                       </div>
 
-                      {isSelected && (
-                        <span
-                          aria-label="Selected model"
-                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#1F6FFF] text-white"
-                        >
-                          <Check className="h-4 w-4 stroke-[2.5]" />
-                        </span>
-                      )}
-                    </div>
+                      <p className="mt-1 text-[13px] text-[var(--zapp-text-secondary)] leading-snug">
+                        {option.oneLine}
+                      </p>
 
-                    <p className="mt-1 text-[14px] text-[var(--zapp-text-secondary)] leading-snug">
-                      {option.oneLine}
-                    </p>
-
-                    <div className="mt-2 text-[13px] text-[var(--zapp-text-muted)]">
-                      {option.detailLine}
+                      <div className="mt-1.5 text-[12px] text-[var(--zapp-text-muted)]">
+                        {option.detailLine}
+                      </div>
                     </div>
-                  </div>
-                </button>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Admin-only Direct Provider Engine Override (strictly live-verified) */}
+          {isAdmin && onSelectProviderOverride && (
+            <div className="border-t border-[var(--zapp-border)] pt-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Cpu className="h-4 w-4 text-[#1F6FFF]" />
+                  <span className="text-[13px] font-semibold text-[var(--zapp-text-primary)]">
+                    Direct Engine Override (Admin)
+                  </span>
+                </div>
+                <span className="text-[11px] font-mono tabular-nums text-[var(--zapp-text-muted)]">
+                  {readyProviders.length}/{adminProviders.length} ready
+                </span>
               </div>
-            );
-          })}
+
+              {loadingProviders ? (
+                <div className="h-16 rounded-xl bg-[var(--zapp-bg-elevated)] animate-pulse" />
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectProviderOverride(null, null);
+                      onClose();
+                    }}
+                    className={`col-span-2 flex items-center justify-between rounded-xl border px-3 py-2.5 text-left text-[13px] transition-colors ${
+                      selectedProviderOverride === null
+                        ? 'border-[#1F6FFF] bg-[#1F6FFF]/10 text-[var(--zapp-text-primary)] font-medium'
+                        : 'border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] text-[var(--zapp-text-secondary)] hover:border-[var(--zapp-border-strong)]'
+                    }`}
+                  >
+                    <span>Auto (Central MCY Routing)</span>
+                    {selectedProviderOverride === null && <Check className="h-4 w-4 text-[#1F6FFF]" />}
+                  </button>
+
+                  {readyProviders.map((prov) => {
+                    const active = selectedProviderOverride === prov.id;
+                    return (
+                      <button
+                        key={prov.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectProviderOverride(prov.id, prov.displayName);
+                          onClose();
+                        }}
+                        className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-[13px] transition-colors ${
+                          active
+                            ? 'border-[#1F6FFF] bg-[#1F6FFF]/10 text-[var(--zapp-text-primary)] font-medium'
+                            : 'border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] text-[var(--zapp-text-primary)] hover:border-[var(--zapp-border-strong)]'
+                        }`}
+                      >
+                        <span className="truncate">{prov.displayName}</span>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#1F6FFF]" />}
+                      </button>
+                    );
+                  })}
+
+                  {unavailableProviders.map((prov) => (
+                    <div
+                      key={prov.id}
+                      aria-disabled="true"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-elevated)]/40 px-3 py-2 text-[12px] text-[var(--zapp-text-muted)] opacity-60 cursor-not-allowed"
+                    >
+                      <span className="truncate">{prov.displayName}</span>
+                      <span className="text-[10px] shrink-0">
+                        {!prov.configured ? 'No key' : 'Off'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

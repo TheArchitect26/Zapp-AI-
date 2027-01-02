@@ -30,6 +30,10 @@ interface AdminOverviewData {
     priority: number;
     available_models: string[];
     configured: boolean;
+    status?: 'ready' | 'unconfigured' | 'disabled';
+    requiredEnvVars?: string[];
+    missingEnvVars?: string[];
+    openRouterBridgeAvailable?: boolean;
   }>;
   providerHealth?: Array<{
     provider_id: string;
@@ -165,6 +169,10 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels, onRefreshUser }: 
   const [errorMsg, setErrorMsg] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [issuedCode, setIssuedCode] = useState<{ email: string; code: string } | null>(null);
+  const [probingAll, setProbingAll] = useState(false);
+  const [liveProbeMap, setLiveProbeMap] = useState<
+    Record<string, { reachable: boolean; latencyMs?: number; detail?: string }>
+  >({});
 
   const [settingsForm, setSettingsForm] = useState<Record<string, string>>({});
 
@@ -212,9 +220,41 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels, onRefreshUser }: 
   const handleTestProvider = async (providerId: string) => {
     try {
       const res = await api.adminTestProvider(providerId);
+      setLiveProbeMap((prev) => ({
+        ...prev,
+        [providerId]: {
+          reachable: Boolean(res.ok),
+          latencyMs: res.latencyMs,
+          detail: res.error || (res.ok ? 'Reachable' : 'Failed'),
+        },
+      }));
       flashStatus(`Provider ${providerId} test ${res.ok ? 'passed' : 'failed'} (${res.latencyMs}ms)${res.error ? `: ${res.error}` : ''}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Provider test failed.');
+    }
+  };
+
+  const handleProbeAllProviders = async () => {
+    setProbingAll(true);
+    setErrorMsg('');
+    try {
+      const res = await api.adminHealthProbe();
+      const nextMap: Record<string, { reachable: boolean; latencyMs?: number; detail?: string }> = {};
+      for (const p of res.liveProbes || []) {
+        nextMap[p.providerId] = {
+          reachable: p.reachable,
+          latencyMs: p.latencyMs,
+          detail: p.detail,
+        };
+      }
+      setLiveProbeMap(nextMap);
+      const reachableCount = (res.liveProbes || []).filter((p) => p.reachable).length;
+      const configuredCount = (res.liveProbes || []).filter((p) => p.configured).length;
+      flashStatus(`Live probe completed: ${reachableCount}/${configuredCount} configured providers reachable.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Live provider probe failed.');
+    } finally {
+      setProbingAll(false);
     }
   };
 
@@ -483,72 +523,103 @@ export function AdminView({ onOpenMobileMenu, onRefreshModels, onRefreshUser }: 
                 <div className="space-y-6">
                   {/* Provider Status Table */}
                   <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] overflow-hidden">
-                    <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-                      <h2 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                        AI Provider Infrastructure
-                      </h2>
-                      <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                        Provider secrets are managed strictly via server environment variables and never exposed to the browser.
-                      </p>
+                    <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                          AI Provider Infrastructure
+                        </h2>
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 font-mono tabular-nums">
+                          {overview.providers.filter((p) => p.configured && p.is_enabled).length} Ready ·{' '}
+                          {overview.providers.filter((p) => !p.configured).length} Unconfigured server env keys · Secrets stay server-side
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={probingAll}
+                        onClick={() => void handleProbeAllProviders()}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:border-blue-500/60 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-50 transition-colors"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${probingAll ? 'animate-spin' : ''}`} />
+                        <span>{probingAll ? 'Probing...' : 'Probe All Configured'}</span>
+                      </button>
                     </div>
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-xs">
                         <thead className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
                           <tr>
                             <th className="px-4 py-3 font-medium">Provider</th>
-                            <th className="px-4 py-3 font-medium">Server Env Var</th>
-                            <th className="px-4 py-3 font-medium">Key Status</th>
+                            <th className="px-4 py-3 font-medium">Required Server Env</th>
+                            <th className="px-4 py-3 font-medium">Key & Reachability</th>
                             <th className="px-4 py-3 font-medium">Models</th>
                             <th className="px-4 py-3 font-medium text-right">Enabled</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                          {overview.providers.map((p) => (
-                            <tr key={p.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-900/50">
-                              <td className="px-4 py-3 font-medium text-zinc-900 dark:text-zinc-100">
-                                {p.display_name}
-                              </td>
-                              <td className="px-4 py-3 font-mono text-zinc-600 dark:text-zinc-400">
-                                {p.env_var_name}
-                              </td>
-                              <td className="px-4 py-3">
-                                <span
-                                  className={
-                                    p.configured
-                                      ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                      : 'text-amber-600 dark:text-amber-400'
-                                  }
-                                >
-                                  {p.configured ? 'Configured' : 'Missing env key'}
-                                </span>
-                              </td>
-                              <td className="px-4 py-3 font-mono text-zinc-600 dark:text-zinc-400">
-                                {p.available_models.join(', ')}
-                              </td>
-                              <td className="px-4 py-3 text-right">
-                                <div className="inline-flex items-center gap-2 justify-end">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleTestProvider(p.id)}
-                                    className="rounded-md border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                          {overview.providers.map((p) => {
+                            const probe = liveProbeMap[p.id];
+                            const envLabel = p.requiredEnvVars?.length ? p.requiredEnvVars.join(' + ') : p.env_var_name;
+                            const missingLabel = p.missingEnvVars?.length ? p.missingEnvVars.join(', ') : p.env_var_name;
+                            return (
+                              <tr key={p.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-900/50">
+                                <td className="px-4 py-3 font-medium text-zinc-900 dark:text-zinc-100">
+                                  <div>{p.display_name}</div>
+                                  {!p.configured && p.openRouterBridgeAvailable && (
+                                    <div className="text-[11px] font-normal text-blue-600 dark:text-blue-400">
+                                      Fallback models available via OpenRouter
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3 font-mono text-zinc-600 dark:text-zinc-400">
+                                  {envLabel}
+                                </td>
+                                <td className="px-4 py-3">
+                                  <div
+                                    className={
+                                      p.configured
+                                        ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                        : 'text-amber-600 dark:text-amber-400'
+                                    }
                                   >
-                                    Test
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleToggleProvider(p.id, p.is_enabled)}
-                                    className={`rounded-md px-2.5 py-1 text-xs font-medium border transition-colors ${
-                                      p.is_enabled
-                                        ? 'border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                                        : 'border-zinc-300 dark:border-zinc-700 text-zinc-500'
-                                    }`}
-                                  >
-                                    {p.is_enabled ? 'Enabled' : 'Disabled'}
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
+                                    {p.configured ? 'Configured' : `Missing: ${missingLabel}`}
+                                  </div>
+                                  {probe && (
+                                    <div
+                                      className={`text-[11px] font-mono tabular-nums mt-0.5 ${
+                                        probe.reachable ? 'text-emerald-500' : 'text-zinc-500 dark:text-zinc-400'
+                                      }`}
+                                    >
+                                      {probe.reachable ? `Reachable (${probe.latencyMs ?? 0}ms)` : probe.detail || 'Unreachable'}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3 font-mono text-zinc-600 dark:text-zinc-400">
+                                  {p.available_models.join(', ')}
+                                </td>
+                                <td className="px-4 py-3 text-right">
+                                  <div className="inline-flex items-center gap-2 justify-end">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleTestProvider(p.id)}
+                                      className="rounded-md border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                    >
+                                      Test
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleToggleProvider(p.id, p.is_enabled)}
+                                      className={`rounded-md px-2.5 py-1 text-xs font-medium border transition-colors ${
+                                        p.is_enabled
+                                          ? 'border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                                          : 'border-zinc-300 dark:border-zinc-700 text-zinc-500'
+                                      }`}
+                                    >
+                                      {p.is_enabled ? 'Enabled' : 'Disabled'}
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

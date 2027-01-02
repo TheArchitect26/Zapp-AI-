@@ -1,5 +1,7 @@
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUpRight,
   BookmarkPlus,
   Check,
   ChevronDown,
@@ -9,12 +11,22 @@ import {
   ExternalLink,
   FileText,
   Globe,
+  MessageSquare,
+  Pencil,
   RotateCcw,
   ShieldCheck,
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+} from 'react';
 import { api, ChatApiError, openChatStream } from '../lib/api';
 import type {
   AgentDefinition,
@@ -34,15 +46,19 @@ import type {
   PresetId,
   ProjectItem,
   ProjectTask,
+  ProviderId,
+  ResponseUIEnvelope,
   SafeUser,
   ToolDefinition,
 } from '../types';
+import { normalizeProviderResponseToUI } from '../../shared/response-ui';
 import { AgentProgressPanel } from './AgentProgressPanel';
 import { Composer, type SuggestionCardItem } from './Composer';
 import { Header } from './Header';
 import { MarkdownRenderer } from './MarkdownRenderer';
-import { ModelSheet, type PublicProfileChoice } from './ModelSheet';
+import { getShortModelLabel, ModelSheet, type PublicProfileChoice } from './ModelSheet';
 import { ProjectTrackerPanel } from './ProjectTrackerPanel';
+import { ResponseUIRenderer } from './ResponseUIRenderer';
 import { WorkspaceSheet } from './WorkspaceSheet';
 import { ZappLogo } from './ZappLogo';
 
@@ -58,10 +74,16 @@ interface ChatWorkspaceProps {
   webResearchEnabled: boolean;
   memoryFeatureEnabled: boolean;
   activeConversation: ConversationItem | null;
+  recentConversations?: ConversationItem[];
+  onSelectConversation?: (conv: ConversationItem) => void;
+  onStartNewChat?: () => void;
+  onRenameConversation?: (id: string, newTitle: string) => Promise<void>;
   activeProject: ProjectItem | null;
   activeTool: ToolDefinition | null;
   selectedPreset: PresetId;
   onChangePreset: (preset: PresetId) => void;
+  externalModelSheetOpen?: boolean;
+  onCloseExternalModelSheet?: () => void;
   workspaces: AgentWorkspace[];
   agents: AgentDefinition[];
   selectedWorkspaceId: string;
@@ -125,6 +147,19 @@ function formatMessageTimestamp(iso?: string): { short: string; full: string } {
   return { short, full };
 }
 
+function formatRelativeDay(iso?: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const diffMs = Date.now() - date.getTime();
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return 'Just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(date);
+}
+
 function formatAccessedDateSa(iso?: string): string {
   if (!iso) return '';
   const date = new Date(iso);
@@ -136,43 +171,35 @@ function formatAccessedDateSa(iso?: string): string {
   }).format(date);
 }
 
-const SUGGESTED_PROMPTS: Array<{
-  title: string;
-  subtitle: string;
-  tag: string;
-  prompt: string;
-  preset: PresetId;
-}> = [
+const DEFAULT_PROMPT_STARTERS: SuggestionCardItem[] = [
   {
-    title: 'SA Business & CIPC Roadmap',
-    subtitle: 'Visual step-by-step launch timeline',
-    tag: 'Timeline',
+    title: 'Code & Architecture',
+    subtitle: 'Debug, refactor, or design systems',
+    tag: 'Developer',
+    prompt: 'Review my backend API architecture and propose concrete reliability, caching, and TypeScript improvements.',
+    preset: 'zapp-reason',
+  },
+  {
+    title: 'SA Business & Tax',
+    subtitle: 'CIPC, SARS VAT & CSD compliance',
+    tag: 'Business',
     prompt:
-      'Give me a practical visual roadmap with steps and timeframes to register a (Pty) Ltd in South Africa, set up SARS tax compliance, and register on the National Treasury CSD.',
+      'Give me a concise step-by-step roadmap to register a (Pty) Ltd in South Africa, set up SARS tax compliance, and register on the National Treasury CSD.',
     preset: 'zapp-fast',
   },
   {
-    title: 'ZAR Budget & Client Quote Chart',
-    subtitle: 'Interactive chart + 15% VAT KPIs',
-    tag: 'Chart + KPIs',
-    prompt:
-      'Build a 6-month ZAR startup expense breakdown chart and summary metrics for a 3-person South African service business, including 15% VAT estimates.',
-    preset: 'zapp-fast',
-  },
-  {
-    title: 'SA Tender & PPPFA Compliance',
-    subtitle: 'CSD, SBD forms & 80/20 scorecard',
-    tag: 'Compliance',
-    prompt:
-      'Compare 80/20 vs 90/10 PPPFA preference point rules and show a visual checklist of required documents for South African National Treasury eTenders.',
+    title: 'Deep Research',
+    subtitle: 'Live web synthesis with sources',
+    tag: 'Research',
+    prompt: 'Research current South African AI and data protection (POPIA) compliance guidance with verified official links.',
     preset: 'zapp-research',
   },
   {
-    title: 'Interactive Study Flashcards & Quiz',
-    subtitle: 'Flip cards + instant self-test',
-    tag: 'Interactive',
+    title: 'ZAR Budget & Quote',
+    subtitle: 'Financial breakdown & KPI metrics',
+    tag: 'Finance',
     prompt:
-      'Teach me the key differences between South African BCEA leave rules and LRA dismissal procedures using interactive flashcards and a quick 3-question quiz.',
+      'Build a 6-month ZAR startup expense breakdown chart and summary metrics for a 3-person South African service business, including 15% VAT estimates.',
     preset: 'zapp-fast',
   },
 ];
@@ -227,56 +254,47 @@ function PastedContentCard({
   };
 
   const formattedSize =
-    item.charCount > 1024
-      ? `${(item.charCount / 1024).toFixed(1)} KB`
-      : `${item.charCount} chars`;
+    item.charCount > 1024 ? `${(item.charCount / 1024).toFixed(1)} KB` : `${item.charCount} chars`;
 
   return (
-    <div className="w-full my-2 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 shadow-2xs overflow-hidden transition-all text-left">
+    <div className="w-full my-2 rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] overflow-hidden text-left">
       <div
         role="button"
         tabIndex={0}
         onClick={() => setExpanded(!expanded)}
         onKeyDown={(e) => e.key === 'Enter' && setExpanded(!expanded)}
-        className="flex items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60 transition-colors select-none"
+        className="flex items-center justify-between gap-3 px-3 py-2 cursor-pointer hover:bg-[var(--zapp-bg-elevated)] transition-colors select-none"
       >
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/15 text-blue-600 dark:text-blue-400 shrink-0">
-            <FileText className="h-4 w-4" />
-          </div>
+          <FileText className="h-4 w-4 text-[#1F6FFF] shrink-0" />
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-xs sm:text-[13px] text-zinc-900 dark:text-zinc-100 truncate">
-                {item.title}
-              </span>
-              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-100 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/60">
-                Pasted text
-              </span>
-            </div>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+            <span className="block font-medium text-xs text-[var(--zapp-text-primary)] truncate">
+              {item.title}
+            </span>
+            <p className="text-[11px] text-[var(--zapp-text-muted)] font-mono tabular-nums">
               {item.lineCount} lines · {formattedSize}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={handleCopy}
             title="Copy pasted content"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--zapp-text-muted)] hover:text-[var(--zapp-text-primary)] hover:bg-[var(--zapp-bg-elevated)]"
           >
             {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
           </button>
-          <div className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 dark:text-zinc-400">
+          <span className="inline-flex h-7 w-7 items-center justify-center text-[var(--zapp-text-muted)]">
             {expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-          </div>
+          </span>
         </div>
       </div>
 
       {expanded && (
-        <div className="border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-black/50 p-3">
-          <pre className="text-xs font-mono text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-all max-h-72 overflow-y-auto leading-relaxed select-text p-1">
+        <div className="border-t border-[var(--zapp-border)] bg-zinc-50/80 dark:bg-black/40 p-3">
+          <pre className="text-xs font-mono text-[var(--zapp-text-primary)] whitespace-pre-wrap break-all max-h-72 overflow-y-auto leading-relaxed select-text">
             {item.content}
           </pre>
         </div>
@@ -297,10 +315,16 @@ export function ChatWorkspace({
   webResearchEnabled,
   memoryFeatureEnabled,
   activeConversation,
+  recentConversations = [],
+  onSelectConversation,
+  onStartNewChat,
+  onRenameConversation,
   activeProject,
   activeTool,
   selectedPreset,
   onChangePreset,
+  externalModelSheetOpen = false,
+  onCloseExternalModelSheet,
   workspaces,
   agents,
   selectedWorkspaceId,
@@ -334,9 +358,15 @@ export function ChatWorkspace({
   } | null>(null);
   const [errorBanner, setErrorBanner] = useState('');
   const [errorAction, setErrorAction] = useState<{ code?: string; canUseBasicAlternative?: boolean } | null>(null);
-  const [lastFailedAttempt, setLastFailedAttempt] = useState<{ prompt: string; preset: PresetId; regenerate: boolean } | null>(null);
+  const [lastFailedAttempt, setLastFailedAttempt] = useState<{
+    prompt: string;
+    preset: PresetId;
+    regenerate: boolean;
+  } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedMemId, setSavedMemId] = useState<string | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingMsgText, setEditingMsgText] = useState('');
   const [listening, setListening] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState('');
   const [trackerOpen, setTrackerOpen] = useState(false);
@@ -353,14 +383,25 @@ export function ChatWorkspace({
       ? 'research'
       : 'instant'
   );
+  const [adminProviderOverride, setAdminProviderOverride] = useState<ProviderId | null>(null);
+  const [adminProviderLabel, setAdminProviderLabel] = useState<string | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const justCreatedConvIdRef = useRef<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const speechBaseInputRef = useRef('');
   const objectUrlsRef = useRef<string[]>([]);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const isAtBottomRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const isModelSheetOpen = modelSheetOpen || externalModelSheetOpen;
+  const closeModelSheet = () => {
+    setModelSheetOpen(false);
+    onCloseExternalModelSheet?.();
+  };
 
   const activeScopeProjectId = activeProject?.id || activeConversation?.project_id || null;
   const activeScopeConversationId = activeConversation?.id || null;
@@ -450,8 +491,12 @@ export function ChatWorkspace({
   }, [selectedPreset]);
 
   useEffect(() => {
+    setEditingMsgId(null);
+    setEditingMsgText('');
     if (!activeConversation) {
       setMessages([]);
+      setShowScrollBottom(false);
+      isAtBottomRef.current = true;
       return;
     }
     if (justCreatedConvIdRef.current === activeConversation.id) {
@@ -467,6 +512,8 @@ export function ChatWorkspace({
       .then((res) => {
         if (!cancelled) {
           setMessages(res.messages as unknown as ChatMessage[]);
+          isAtBottomRef.current = true;
+          setShowScrollBottom(false);
         }
       })
       .catch((err) => {
@@ -482,8 +529,19 @@ export function ChatWorkspace({
     };
   }, [activeConversation?.id]);
 
+  const handleScrollViewport = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom < 96;
+    isAtBottomRef.current = nearBottom;
+    setShowScrollBottom(!nearBottom && messages.length > 0);
+  };
+
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
+    if (isAtBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
+    }
   }, [messages, streaming]);
 
   useEffect(() => {
@@ -542,9 +600,15 @@ export function ChatWorkspace({
     setAttachments((prev) => prev.filter((a) => a.id !== att.id));
   };
 
-  const handleSend = async (overridePrompt?: string, overridePreset?: PresetId, regenerate = false, isRetry = false) => {
+  const handleSend = async (
+    overridePrompt?: string,
+    overridePreset?: PresetId,
+    regenerate = false,
+    isRetry = false,
+    editMessageId?: string
+  ) => {
     const rawText = (overridePrompt ?? input).trim();
-    const activePasted = !overridePrompt && !regenerate && !isRetry ? pastedContents : [];
+    const activePasted = !overridePrompt && !regenerate && !isRetry && !editMessageId ? pastedContents : [];
     const pastedBlock =
       activePasted.length > 0
         ? activePasted
@@ -555,7 +619,7 @@ export function ChatWorkspace({
     const combinedText = [rawText, pastedBlock].filter(Boolean).join('\n\n');
     const textToSend =
       combinedText ||
-      (!regenerate && !isRetry && attachments.length > 0
+      (!regenerate && !isRetry && !editMessageId && attachments.length > 0
         ? attachments.some((a) => a.mime_type.startsWith('image/'))
           ? 'Analyze the attached image.'
           : 'Summarize the attached document.'
@@ -570,7 +634,6 @@ export function ChatWorkspace({
 
     const requestedPreset = overridePreset || selectedPreset;
     const requestedPresetInfo = presets.find((p) => p.preset_id === requestedPreset);
-    // For one-click suggested prompts/cards, automatically fall back to zapp-fast if the preset requires an upgrade
     const effectivePreset: PresetId =
       overridePreset && requestedPresetInfo && requestedPresetInfo.plan_allowed === false
         ? 'zapp-fast'
@@ -584,6 +647,7 @@ export function ChatWorkspace({
     setErrorBanner('');
     setErrorAction(null);
     setLastFailedAttempt(null);
+    isAtBottomRef.current = true;
 
     const activeAssistantId = `streaming-assistant-${Date.now()}`;
     const streamingPlaceholder: ChatMessage = {
@@ -594,7 +658,18 @@ export function ChatWorkspace({
       created_at: new Date().toISOString(),
     };
 
-    if (!regenerate && !isRetry) {
+    if (editMessageId) {
+      setEditingMsgId(null);
+      setEditingMsgText('');
+      setMessages((prev) => {
+        const targetIdx = prev.findIndex((m) => m.id === editMessageId);
+        if (targetIdx === -1) return [...prev, streamingPlaceholder];
+        const kept = prev.slice(0, targetIdx + 1).map((m, idx) =>
+          idx === targetIdx ? { ...m, content: textToSend } : m
+        );
+        return [...kept, streamingPlaceholder];
+      });
+    } else if (!regenerate && !isRetry) {
       const optimisticUserMsg: ChatMessage = {
         id: `temp-user-${Date.now()}`,
         conversation_id: activeConversation?.id || 'pending',
@@ -619,8 +694,8 @@ export function ChatWorkspace({
       });
     }
 
-    const attachmentIdsToSend = attachments.map((a) => a.id);
-    if (!regenerate && !isRetry) setAttachments([]);
+    const attachmentIdsToSend = editMessageId ? [] : attachments.map((a) => a.id);
+    if (!regenerate && !isRetry && !editMessageId) setAttachments([]);
 
     setStreaming(true);
     setStreamingMessageId(activeAssistantId);
@@ -639,11 +714,13 @@ export function ChatWorkspace({
         conversationId: activeConversation?.id,
         message: isRetry ? '' : textToSend,
         preset: effectivePreset,
+        preferredProvider: user.role === 'admin' ? adminProviderOverride : undefined,
         projectId: activeProject?.id || activeConversation?.project_id || null,
         toolId: activeTool?.id || activeConversation?.tool_id || null,
         attachmentIds: attachmentIdsToSend,
         webResearch: effectiveWebResearch,
         regenerate: regenerate || isRetry,
+        editMessageId,
         workspaceId: selectedWorkspaceId,
         orchestrationMode: selectedOrchestrationMode,
         signal: controller.signal,
@@ -663,11 +740,7 @@ export function ChatWorkspace({
         if (controller.signal.aborted || !delta) return;
         accumulatedText += delta;
         setMessages((prev) =>
-          prev.map((m) =>
-            m.id === activeAssistantId
-              ? { ...m, content: m.content + delta }
-              : m
-          )
+          prev.map((m) => (m.id === activeAssistantId ? { ...m, content: m.content + delta } : m))
         );
       };
 
@@ -725,8 +798,7 @@ export function ChatWorkspace({
             preset: String(payload.preset || ''),
             saDomains: Array.isArray(payload.saDomains) ? (payload.saDomains as string[]) : [],
             searchActive: Boolean(payload.searchActive),
-            knowledgeMode:
-              payload.knowledgeMode === 'live_data' ? 'live_data' : 'baseline_knowledge',
+            knowledgeMode: payload.knowledgeMode === 'live_data' ? 'live_data' : 'baseline_knowledge',
             complianceTriggers: Array.isArray(payload.complianceTriggers)
               ? (payload.complianceTriggers as ComplianceReminder[])
               : [],
@@ -741,6 +813,7 @@ export function ChatWorkspace({
             citations?: Citation[];
             knowledgeMode?: KnowledgeMode;
             complianceTriggers?: ComplianceReminder[];
+            response_ui?: ResponseUIEnvelope | null;
             trackerUpdated?: boolean;
             trackerAction?: string;
             tasks?: ProjectTask[];
@@ -760,10 +833,7 @@ export function ChatWorkspace({
           if (Array.isArray(done.tasks)) {
             setTasks(done.tasks);
           }
-          if (
-            done.trackerUpdated &&
-            (done.trackerAction === 'added' || done.trackerAction === 'handoff')
-          ) {
+          if (done.trackerUpdated && (done.trackerAction === 'added' || done.trackerAction === 'handoff')) {
             setTrackerOpen(true);
           }
           const finalConvId = done.conversationId || resolvedConvId;
@@ -782,6 +852,7 @@ export function ChatWorkspace({
                     compliance_triggers: (done.complianceTriggers || []) as ComplianceReminder[],
                     orchestration_run_id: done.orchestrationRunId || null,
                     orchestration_run: done.orchestrationRun || latestStreamingRun || null,
+                    response_ui: done.response_ui ?? null,
                     latency_ms: done.latencyMs,
                     feedback: 0,
                   }
@@ -1059,7 +1130,7 @@ export function ChatWorkspace({
     rec.onerror = (event) => {
       setListening(false);
       if (event?.error === 'not-allowed' || event?.error === 'service-not-allowed') {
-        setVoiceNotice('Microphone permission was denied. Enable microphone access in your browser settings to dictate.');
+        setVoiceNotice('Microphone permission was denied. Enable microphone access to dictate.');
       } else if (event?.error !== 'aborted') {
         setVoiceNotice('Voice dictation stopped or could not hear audio.');
       }
@@ -1081,8 +1152,7 @@ export function ChatWorkspace({
   const firstName = user.full_name.split(' ')[0] || user.full_name;
   const isEmpty = messages.length === 0 && !streaming && !loadingMessages;
   const openTaskCount = tasks.filter((t) => t.status !== 'done').length;
-  const activeWorkspace =
-    workspaces.find((w) => w.id === selectedWorkspaceId) || workspaces[0];
+  const activeWorkspace = workspaces.find((w) => w.id === selectedWorkspaceId) || workspaces[0];
 
   const handleSelectPreset = (nextPreset: PresetId) => {
     onChangePreset(nextPreset);
@@ -1102,265 +1172,442 @@ export function ChatWorkspace({
     }
   };
 
-  const activeSuggestions: SuggestionCardItem[] = activeTool
-    ? activeTool.suggestedInputs.map((s) => ({
-        title: activeTool.name,
+  const activeSuggestions: SuggestionCardItem[] = useMemo(() => {
+    if (activeTool) {
+      return activeTool.suggestedInputs.slice(0, 4).map((s, idx) => ({
+        title: `${activeTool.name} · ${idx + 1}`,
         subtitle: activeTool.category,
         tag: activeTool.visualCapabilities?.[0] || 'Workflow',
         prompt: s,
         preset: activeTool.recommendedPreset,
-      }))
-    : SUGGESTED_PROMPTS;
+      }));
+    }
+    if (activeProject) {
+      return [
+        {
+          title: 'Project Summary',
+          subtitle: 'Review project files & status',
+          tag: 'Project',
+          prompt: `Summarize the current objectives, open tasks, and documents in project "${activeProject.name}".`,
+          preset: 'zapp-fast',
+        },
+        {
+          title: 'Action Plan',
+          subtitle: 'Generate milestone checklist',
+          tag: 'Plan',
+          prompt: `Create an actionable milestone plan for "${activeProject.name}" with owners and realistic deadlines.`,
+          preset: 'zapp-reason',
+        },
+        ...DEFAULT_PROMPT_STARTERS.slice(0, 2),
+      ];
+    }
+    return DEFAULT_PROMPT_STARTERS;
+  }, [activeTool, activeProject]);
+
+  const homeRecentConversations = useMemo(
+    () => recentConversations.filter((c) => !c.is_archived).slice(0, 4),
+    [recentConversations]
+  );
+
+  const activeModelShortLabel = getShortModelLabel(selectedPreset, selectedPublicProfile);
+  const fullComposerModelLabel =
+    user.role === 'admin' && adminProviderOverride && adminProviderLabel
+      ? `${activeModelShortLabel} · ${adminProviderLabel}`
+      : activeModelShortLabel;
 
   return (
     <div className="flex h-full flex-1 min-w-0 overflow-hidden bg-[var(--zapp-bg-canvas)] text-[var(--zapp-text-primary)]">
-    <div className="flex h-full flex-1 flex-col min-w-0 bg-[var(--zapp-bg-canvas)]">
-      {/* Mobile-First 4-Slot Top Header */}
-      <Header
-        theme={theme}
-        onToggleTheme={onToggleTheme}
-        mobileMenuOpen={mobileMenuOpen}
-        onOpenMobileMenu={onOpenMobileMenu}
-        desktopSidebarCollapsed={desktopSidebarCollapsed}
-        onExpandDesktopSidebar={onExpandDesktopSidebar}
-        activeWorkspace={activeWorkspace}
-        selectedPreset={selectedPreset}
-        selectedProfile={selectedPublicProfile}
-        showWorkspaceSelector={user.role === 'admin'}
-        onOpenWorkspaceSheet={() => setWorkspaceSheetOpen(true)}
-        onOpenModelSheet={() => setModelSheetOpen(true)}
-        trackerOpen={trackerOpen}
-        openTaskCount={openTaskCount}
-        onToggleTracker={() => setTrackerOpen((v) => !v)}
-        activeProject={activeProject}
-        activeTool={activeTool}
-        disabled={streaming}
-      />
+      <div className="flex h-full flex-1 flex-col min-w-0 bg-[var(--zapp-bg-canvas)] relative">
+        {/* Clean Minimalist Top Header */}
+        <Header
+          theme={theme}
+          onToggleTheme={onToggleTheme}
+          mobileMenuOpen={mobileMenuOpen}
+          onOpenMobileMenu={onOpenMobileMenu}
+          desktopSidebarCollapsed={desktopSidebarCollapsed}
+          onExpandDesktopSidebar={onExpandDesktopSidebar}
+          activeWorkspace={activeWorkspace}
+          selectedPreset={selectedPreset}
+          selectedProfile={selectedPublicProfile}
+          selectedProviderOverride={user.role === 'admin' ? adminProviderOverride : null}
+          selectedProviderLabel={user.role === 'admin' ? adminProviderLabel : null}
+          showWorkspaceSelector={user.role === 'admin'}
+          onOpenWorkspaceSheet={() => setWorkspaceSheetOpen(true)}
+          onOpenModelSheet={() => setModelSheetOpen(true)}
+          trackerOpen={trackerOpen}
+          openTaskCount={openTaskCount}
+          onToggleTracker={() => setTrackerOpen((v) => !v)}
+          activeConversation={activeConversation}
+          onRenameActiveConversation={
+            activeConversation && onRenameConversation
+              ? (newTitle) => onRenameConversation(activeConversation.id, newTitle)
+              : undefined
+          }
+          onStartNewChat={onStartNewChat}
+          activeProject={activeProject}
+          activeTool={activeTool}
+          disabled={streaming}
+        />
 
-      {/* Mode unavailable warning */}
-      {activePresetInfo && !activePresetInfo.available && (
-        <div className="border-b border-amber-300 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-2 text-[13px] text-amber-800 dark:text-amber-200">
-          {activePresetInfo.display_name} is currently unavailable while AI service credentials are being configured by your administrator. Please switch modes or try again later.
-        </div>
-      )}
+        {/* Mode unavailable warning */}
+        {activePresetInfo && !activePresetInfo.available && (
+          <div className="border-b border-amber-300 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-2 text-[13px] text-amber-800 dark:text-amber-200">
+            {activePresetInfo.display_name} is currently unavailable while AI service credentials are being configured by your administrator. Please switch modes or try again later.
+          </div>
+        )}
 
-      {/* Usage Warning Thresholds (75%, 90%, 100%) */}
-      {user.credits && user.credits.warningLevel !== 'none' && (
-        <div
-          className={`border-b px-4 py-2 text-[13px] flex flex-wrap items-center justify-between gap-2 ${
-            user.credits.warningLevel === 'exhausted_100'
-              ? 'border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/35 text-red-800 dark:text-red-200'
-              : user.credits.warningLevel === 'warning_90'
-              ? 'border-amber-300 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
-              : 'border-blue-200 dark:border-blue-900/50 bg-blue-50/70 dark:bg-blue-950/20 text-zinc-700 dark:text-zinc-300'
-          }`}
-        >
-          <span className="inline-flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>
-              {user.credits.warningLevel === 'exhausted_100'
-                ? 'Your available credits are exhausted. Upgrade your plan or purchase a credit top-up to continue.'
+        {/* Usage Warning Thresholds */}
+        {user.credits && user.credits.warningLevel !== 'none' && (
+          <div
+            className={`border-b px-4 py-2 text-[13px] flex flex-wrap items-center justify-between gap-2 ${
+              user.credits.warningLevel === 'exhausted_100'
+                ? 'border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/35 text-red-800 dark:text-red-200'
                 : user.credits.warningLevel === 'warning_90'
-                ? `Low credits: ${user.credits.totalRemaining.toLocaleString()} credits left (${user.credits.usagePercent}% of monthly allowance used).`
-                : `${user.credits.usagePercent}% of monthly credits used (${user.credits.totalRemaining.toLocaleString()} credits remaining).`}
-            </span>
-          </span>
-          <button
-            type="button"
-            onClick={onOpenBilling}
-            className="font-semibold underline underline-offset-2 hover:opacity-80 shrink-0"
+                ? 'border-amber-300 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+                : 'border-blue-200 dark:border-blue-900/50 bg-blue-50/70 dark:bg-blue-950/20 text-zinc-700 dark:text-zinc-300'
+            }`}
           >
-            Plans & Top-Ups
-          </button>
-        </div>
-      )}
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>
+                {user.credits.warningLevel === 'exhausted_100'
+                  ? 'Your available credits are exhausted. Upgrade your plan or purchase a credit top-up to continue.'
+                  : user.credits.warningLevel === 'warning_90'
+                  ? `Low credits: ${user.credits.totalRemaining.toLocaleString()} credits left (${user.credits.usagePercent}% of monthly allowance used).`
+                  : `${user.credits.usagePercent}% of monthly credits used (${user.credits.totalRemaining.toLocaleString()} credits remaining).`}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={onOpenBilling}
+              className="font-semibold underline underline-offset-2 hover:opacity-80 shrink-0"
+            >
+              Plans & Top-Ups
+            </button>
+          </div>
+        )}
 
-      {/* Conversation Scroll Viewport */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
-        <div className="mx-auto max-w-3xl h-full">
-          {loadingMessages ? (
-            <div className="space-y-4 py-8">
-              <div className="h-14 rounded-xl bg-[var(--zapp-bg-elevated)] animate-pulse" />
-              <div className="h-28 rounded-xl bg-[var(--zapp-bg-elevated)] animate-pulse" />
-            </div>
-          ) : isEmpty ? (
-            <div className="flex h-full flex-col justify-center py-6 sm:py-12">
-              <ZappLogo size={38} showWordmark={false} className="mb-4" />
-              <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--zapp-text-primary)] text-balance">
-                {getTimeGreeting()}, {firstName}.
-              </h1>
-              <p className="mt-2 text-[15px] leading-relaxed text-[var(--zapp-text-secondary)] max-w-xl">
-                {activeProject
-                  ? `Project: ${activeProject.name}${activeProject.description ? ` — ${activeProject.description}` : ''}`
-                  : activeTool
-                  ? `${activeTool.name}: ${activeTool.description}`
-                  : activeWorkspace
-                  ? `${activeWorkspace.name} · ${activeWorkspace.description}`
-                  : 'Independent AI workspace by Musa Connect Yield. Built for fast answers, deep reasoning, live web research, and South African context.'}
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-6">
-              {messages.map((msg, idx) => {
-                const isUser = msg.role === 'user';
-                const isActiveStreamMsg = streaming && msg.id === streamingMessageId;
-                const isLastAssistant = !isUser && idx === messages.length - 1;
-                const ts = formatMessageTimestamp(msg.created_at);
-                return (
-                  <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-                    {isUser ? (
-                      <div className="max-w-[92%] sm:max-w-[78%] flex flex-col items-end">
-                        <div className="w-full rounded-2xl bg-zinc-200/80 dark:bg-zinc-800/90 px-4 py-3 text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100">
-                          {msg.attachments && msg.attachments.length > 0 && (
-                            <div className="mb-2 flex flex-wrap gap-2 text-xs text-zinc-600 dark:text-zinc-300">
-                              {msg.attachments.map((att) =>
-                                att.previewUrl ? (
-                                  <div
-                                    key={att.id}
-                                    className="inline-flex items-center gap-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white/80 dark:bg-zinc-900/90 p-1.5 pr-2.5"
-                                  >
-                                    <img
-                                      src={att.previewUrl}
-                                      alt={att.filename}
-                                      className="h-10 w-10 rounded object-cover shrink-0"
-                                    />
-                                    <span className="truncate max-w-[150px]">{att.filename}</span>
-                                  </div>
-                                ) : (
-                                  <span
-                                    key={att.id}
-                                    className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white/70 dark:bg-zinc-900/80 px-2 py-1"
-                                  >
-                                    <FileText className="h-3.5 w-3.5 text-blue-500" />
-                                    <span className="truncate max-w-[180px]">{att.filename}</span>
-                                  </span>
-                                )
-                              )}
+        {/* Main Scroll Viewport */}
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScrollViewport}
+          className="flex-1 overflow-y-auto px-3.5 sm:px-6 py-4 sm:py-6"
+        >
+          <div className="mx-auto max-w-3xl h-full">
+            {loadingMessages ? (
+              <div className="space-y-4 py-6">
+                <div className="ml-auto h-12 w-2/3 rounded-2xl bg-[var(--zapp-bg-elevated)] animate-pulse" />
+                <div className="h-28 rounded-2xl bg-[var(--zapp-bg-elevated)] animate-pulse" />
+              </div>
+            ) : isEmpty ? (
+              /* Redesigned Minimalist ChatGPT-Caliber Home Screen */
+              <div className="flex min-h-full flex-col justify-between py-2 sm:py-8 gap-6">
+                <div className="my-auto space-y-6">
+                  {/* Compact Brand Identity + Greeting */}
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-3">
+                      <ZappLogo size={34} showWordmark={false} />
+                      <h1 className="font-display text-2xl sm:text-[28px] font-semibold tracking-tight text-[var(--zapp-text-primary)]">
+                        {getTimeGreeting()}, {firstName}.
+                      </h1>
+                    </div>
+                    <p className="text-[14px] sm:text-[15px] leading-relaxed text-[var(--zapp-text-secondary)] max-w-xl">
+                      {activeProject
+                        ? `Project: ${activeProject.name}${activeProject.description ? ` · ${activeProject.description}` : ''}`
+                        : activeTool
+                        ? `${activeTool.name} · ${activeTool.description}`
+                        : user.role === 'admin' && activeWorkspace
+                        ? `${activeWorkspace.name} · ${activeWorkspace.description}`
+                        : 'What would you like to work on today?'}
+                    </p>
+                  </div>
+
+                  {/* Compact Context-Aware Suggested Prompts Grid */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" aria-label="Suggested prompts">
+                    {activeSuggestions.map((item, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => void handleSend(item.prompt, item.preset)}
+                        className="group flex flex-col justify-between rounded-2xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] px-4 py-3 text-left hover:border-[#1F6FFF]/60 hover:bg-[var(--zapp-bg-elevated)]/60 active:scale-[0.99] transition-all"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] sm:text-[14px] font-semibold text-[var(--zapp-text-primary)] truncate">
+                            {item.title}
+                          </span>
+                          <ArrowUpRight className="h-3.5 w-3.5 text-[var(--zapp-text-muted)] group-hover:text-[#1F6FFF] shrink-0 transition-colors" />
+                        </div>
+                        <p className="mt-1 text-[12px] sm:text-[13px] text-[var(--zapp-text-secondary)] line-clamp-2 leading-snug">
+                          {item.subtitle || item.prompt}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Recent Conversations Quick Resume */}
+                  {homeRecentConversations.length > 0 && onSelectConversation && !activeTool && (
+                    <div className="space-y-2 pt-1">
+                      <p className="text-[12px] font-medium text-[var(--zapp-text-muted)]">
+                        Continue recent
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {homeRecentConversations.map((conv) => (
+                          <button
+                            key={conv.id}
+                            type="button"
+                            onClick={() => onSelectConversation(conv)}
+                            className="flex min-h-[42px] items-center justify-between gap-2.5 rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)]/70 px-3 py-2 text-left hover:border-[var(--zapp-border-strong)] hover:bg-[var(--zapp-bg-elevated)] transition-colors"
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <MessageSquare className="h-3.5 w-3.5 text-[var(--zapp-text-muted)] shrink-0" />
+                              <span className="truncate text-[13px] font-medium text-[var(--zapp-text-primary)]">
+                                {conv.title}
+                              </span>
+                            </span>
+                            <span className="text-[11px] text-[var(--zapp-text-muted)] tabular-nums shrink-0">
+                              {formatRelativeDay(conv.updated_at || conv.created_at)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              /* Active Conversation Stream */
+              <div className="space-y-6 pb-4">
+                {messages.map((msg, idx) => {
+                  const isUser = msg.role === 'user';
+                  const isActiveStreamMsg = streaming && msg.id === streamingMessageId;
+                  const isLastAssistant = !isUser && idx === messages.length - 1;
+                  const isEditingThis = isUser && editingMsgId === msg.id;
+                  const canEditUserMsg =
+                    isUser &&
+                    !streaming &&
+                    !msg.id.startsWith('temp-') &&
+                    Boolean(activeConversation?.id);
+                  const ts = formatMessageTimestamp(msg.created_at);
+
+                  return (
+                    <div key={msg.id} className={`group flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                      {isUser ? (
+                        <div className={`${isEditingThis ? 'w-full' : 'max-w-[92%] sm:max-w-[78%]'} flex flex-col items-end`}>
+                          {isEditingThis ? (
+                            <div className="w-full rounded-2xl border border-[#1F6FFF] bg-[var(--zapp-bg-surface)] p-3 space-y-2.5">
+                              <textarea
+                                autoFocus
+                                rows={3}
+                                value={editingMsgText}
+                                onChange={(e) => setEditingMsgText(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') {
+                                    setEditingMsgId(null);
+                                    setEditingMsgText('');
+                                  }
+                                }}
+                                aria-label="Edit message"
+                                className="w-full resize-y bg-transparent text-[15px] leading-relaxed text-[var(--zapp-text-primary)] focus:outline-none"
+                              />
+                              <div className="flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMsgId(null);
+                                    setEditingMsgText('');
+                                  }}
+                                  className="rounded-xl border border-[var(--zapp-border)] px-3 py-1.5 text-[12px] font-medium text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!editingMsgText.trim()}
+                                  onClick={() =>
+                                    void handleSend(editingMsgText.trim(), selectedPreset, false, false, msg.id)
+                                  }
+                                  className="rounded-xl bg-[#1F6FFF] hover:bg-[#145ce0] disabled:opacity-50 px-3.5 py-1.5 text-[12px] font-semibold text-white transition-colors"
+                                >
+                                  Save & Resend
+                                </button>
+                              </div>
                             </div>
-                          )}
-                          {(() => {
-                            const { displayText, pastedItems } = extractPastedContent(msg.content);
-                            return (
-                              <>
-                                {pastedItems.length > 0 && (
-                                  <div className="mb-2 space-y-1.5">
-                                    {pastedItems.map((item) => (
-                                      <PastedContentCard key={item.id} item={item} />
-                                    ))}
+                          ) : (
+                            <>
+                              <div className="w-full rounded-2xl bg-[var(--zapp-bg-user-bubble)] px-4 py-2.5 text-[15px] leading-relaxed text-[var(--zapp-text-primary)]">
+                                {msg.attachments && msg.attachments.length > 0 && (
+                                  <div className="mb-2 flex flex-wrap gap-2 text-xs text-[var(--zapp-text-secondary)]">
+                                    {msg.attachments.map((att) =>
+                                      att.previewUrl ? (
+                                        <div
+                                          key={att.id}
+                                          className="inline-flex items-center gap-2 rounded-lg border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] p-1.5 pr-2.5"
+                                        >
+                                          <img
+                                            src={att.previewUrl}
+                                            alt={att.filename}
+                                            className="h-10 w-10 rounded object-cover shrink-0"
+                                          />
+                                          <span className="truncate max-w-[150px]">{att.filename}</span>
+                                        </div>
+                                      ) : (
+                                        <span
+                                          key={att.id}
+                                          className="inline-flex items-center gap-1.5 rounded-md border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] px-2 py-1"
+                                        >
+                                          <FileText className="h-3.5 w-3.5 text-[#1F6FFF]" />
+                                          <span className="truncate max-w-[180px]">{att.filename}</span>
+                                        </span>
+                                      )
+                                    )}
                                   </div>
                                 )}
-                                {displayText && <p className="whitespace-pre-wrap">{displayText}</p>}
-                              </>
-                            );
-                          })()}
-                        </div>
-                        {ts.short && (
-                          <time
-                            dateTime={msg.created_at}
-                            title={ts.full}
-                            className="mt-1 px-1 text-[11px] tabular-nums text-zinc-400 dark:text-zinc-500"
-                          >
-                            {ts.short}
-                          </time>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="w-full space-y-2.5">
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                          <span className="font-display font-semibold text-zinc-900 dark:text-zinc-100">Zapp AI</span>
-                          <span aria-hidden="true">·</span>
-                          {(isActiveStreamMsg && streamingMeta
-                            ? streamingMeta.knowledgeMode === 'live_data'
-                            : msg.knowledge_mode === 'live_data') ? (
-                            <span className="font-medium text-emerald-600 dark:text-emerald-400">Live Data</span>
-                          ) : (
-                            <span className="text-zinc-500 dark:text-zinc-400">Baseline Knowledge</span>
-                          )}
-                          {isActiveStreamMsg && streamingMeta ? (
-                            <>
-                              {streamingMeta.preset && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="text-[11px]">
-                                    {selectedPublicProfile === 'developer'
-                                      ? 'Zapp Developer'
-                                      : streamingMeta.preset === 'zapp-reason'
-                                      ? 'Zapp Advanced'
-                                      : streamingMeta.preset === 'zapp-research'
-                                      ? 'Zapp Research'
-                                      : 'Zapp Instant'}
-                                  </span>
-                                </>
-                              )}
-                              {streamingMeta.searchActive && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="text-blue-600 dark:text-blue-400">Web search active</span>
-                                </>
-                              )}
-                              {streamingMeta.saDomains.length > 0 && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>SA Context: {streamingMeta.saDomains[0]}</span>
-                                </>
-                              )}
-                            </>
-                          ) : (
-                            <>
-                              {msg.latency_ms ? (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums text-[11px]">{(msg.latency_ms / 1000).toFixed(1)}s</span>
-                                </>
-                              ) : null}
-                            </>
-                          )}
-                          {ts.short && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <time
-                                dateTime={msg.created_at}
-                                title={ts.full}
-                                className="text-[11px] tabular-nums text-zinc-400 dark:text-zinc-500"
-                              >
-                                {ts.short}
-                              </time>
+                                {(() => {
+                                  const { displayText, pastedItems } = extractPastedContent(msg.content);
+                                  return (
+                                    <>
+                                      {pastedItems.length > 0 && (
+                                        <div className="mb-2 space-y-1.5">
+                                          {pastedItems.map((item) => (
+                                            <PastedContentCard key={item.id} item={item} />
+                                          ))}
+                                        </div>
+                                      )}
+                                      {displayText && <p className="whitespace-pre-wrap">{displayText}</p>}
+                                    </>
+                                  );
+                                })()}
+                              </div>
+
+                              <div className="mt-1 flex items-center gap-1 px-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                                {ts.short && (
+                                  <time
+                                    dateTime={msg.created_at}
+                                    title={ts.full}
+                                    className="text-[11px] tabular-nums text-[var(--zapp-text-muted)] mr-1"
+                                  >
+                                    {ts.short}
+                                  </time>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                                  title="Copy prompt"
+                                  aria-label="Copy prompt"
+                                  className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--zapp-text-muted)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)]"
+                                >
+                                  {copiedId === msg.id ? (
+                                    <Check className="h-3 w-3 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                </button>
+                                {canEditUserMsg && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingMsgId(msg.id);
+                                      setEditingMsgText(msg.content);
+                                    }}
+                                    title="Edit and resend"
+                                    aria-label="Edit message"
+                                    className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--zapp-text-muted)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)]"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                    <span>Edit</span>
+                                  </button>
+                                )}
+                              </div>
                             </>
                           )}
                         </div>
-
-                        {user.role === 'admin' && (() => {
-                          const runForTurn = isActiveStreamMsg ? streamingRun : msg.orchestration_run;
-                          if (!runForTurn) return null;
-                          return <AgentProgressPanel run={runForTurn} isStreaming={isActiveStreamMsg} />;
-                        })()}
-
-                        {isActiveStreamMsg && !msg.content ? (
-                          <div className="flex items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400 py-2">
-                            <span>
-                              {streamingMeta?.searchActive
-                                ? 'Searching verified sources and building response'
-                                : user.role === 'admin'
-                                ? streamingRun?.steps.find((s) => s.status === 'in_progress')?.label ||
-                                  'Thinking and structuring response'
-                                : 'Thinking and structuring response'}
+                      ) : (
+                        <div className="w-full space-y-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--zapp-text-muted)]">
+                            <ZappLogo size={20} showWordmark={false} />
+                            <span className="font-display font-semibold text-[var(--zapp-text-primary)]">
+                              Zapp AI
                             </span>
-                            <span
-                              aria-hidden="true"
-                              className="inline-block h-3.5 w-1.5 bg-blue-500 animate-pulse rounded-[1px]"
-                            />
+                            <span aria-hidden="true">·</span>
+                            {(isActiveStreamMsg && streamingMeta
+                              ? streamingMeta.knowledgeMode === 'live_data'
+                              : msg.knowledge_mode === 'live_data') ? (
+                              <span className="font-medium text-emerald-500">Live Data</span>
+                            ) : (
+                              <span>Baseline Knowledge</span>
+                            )}
+                            {isActiveStreamMsg && streamingMeta ? (
+                              <>
+                                {streamingMeta.searchActive && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-[#1F6FFF]">Web search active</span>
+                                  </>
+                                )}
+                                {streamingMeta.saDomains.length > 0 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>SA: {streamingMeta.saDomains[0]}</span>
+                                  </>
+                                )}
+                              </>
+                            ) : msg.latency_ms ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums text-[11px]">
+                                  {(msg.latency_ms / 1000).toFixed(1)}s
+                                </span>
+                              </>
+                            ) : null}
+                            {ts.short && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <time dateTime={msg.created_at} title={ts.full} className="text-[11px] tabular-nums">
+                                  {ts.short}
+                                </time>
+                              </>
+                            )}
                           </div>
-                        ) : (
-                          <div>
-                            <MarkdownRenderer
-                              content={msg.content}
-                              isStreaming={isActiveStreamMsg}
-                              onFollowUpPrompt={
-                                !streaming && isLastAssistant
-                                  ? (followUp) => void handleSend(followUp)
-                                  : undefined
-                              }
-                              onAddVisualTasks={async (steps) => {
+
+                          {user.role === 'admin' && (() => {
+                            const runForTurn = isActiveStreamMsg ? streamingRun : msg.orchestration_run;
+                            if (!runForTurn) return null;
+                            return <AgentProgressPanel run={runForTurn} isStreaming={isActiveStreamMsg} />;
+                          })()}
+
+                          {isActiveStreamMsg && !msg.content ? (
+                            <div className="flex items-center gap-2 text-sm text-[var(--zapp-text-secondary)] py-2 pl-7">
+                              <span>
+                                {streamingMeta?.searchActive
+                                  ? 'Searching verified sources...'
+                                  : user.role === 'admin'
+                                  ? streamingRun?.steps.find((s) => s.status === 'in_progress')?.label ||
+                                    'Thinking...'
+                                  : 'Thinking...'}
+                              </span>
+                              <span
+                                aria-hidden="true"
+                                className="inline-block h-3.5 w-1.5 bg-[#1F6FFF] animate-pulse rounded-[1px]"
+                              />
+                            </div>
+                          ) : (
+                            (() => {
+                              const prevUserMsg = [...messages.slice(0, idx)]
+                                .reverse()
+                                .find((m) => m.role === 'user');
+                              const uiEnvelope =
+                                !isActiveStreamMsg && msg.response_ui
+                                  ? msg.response_ui
+                                  : normalizeProviderResponseToUI({
+                                      userMessage: prevUserMsg?.content || '',
+                                      rawText: msg.content,
+                                      attachments: prevUserMsg?.attachments,
+                                      hasWebSearch: msg.knowledge_mode === 'live_data',
+                                      isStreaming: isActiveStreamMsg,
+                                    });
+                              const addTasksHandler = async (
+                                steps: Array<{ title: string; owner?: string; timeframe?: string }>
+                              ) => {
                                 for (const st of steps.slice(0, 8)) {
                                   if (!st.title?.trim()) continue;
                                   await api.createTask({
@@ -1372,346 +1619,390 @@ export function ChatWorkspace({
                                 }
                                 await refreshTasks();
                                 setTrackerOpen(true);
-                              }}
-                            />
-                            {isActiveStreamMsg && (
-                              <span
-                                aria-hidden="true"
-                                className="inline-block mt-1 h-4 w-2 align-middle bg-blue-500 animate-pulse rounded-[1px]"
-                              />
-                            )}
-                          </div>
-                        )}
+                              };
+                              return (
+                                <div className="pl-0 sm:pl-7">
+                                  {uiEnvelope.renderMarkdown && (
+                                    <MarkdownRenderer
+                                      content={uiEnvelope.cleanMarkdown}
+                                      isStreaming={isActiveStreamMsg}
+                                      onFollowUpPrompt={
+                                        !streaming && isLastAssistant
+                                          ? (followUp) => void handleSend(followUp)
+                                          : undefined
+                                      }
+                                      onAddVisualTasks={addTasksHandler}
+                                    />
+                                  )}
+                                  <ResponseUIRenderer
+                                    envelope={uiEnvelope}
+                                    messageId={msg.id}
+                                    isStreaming={isActiveStreamMsg}
+                                    onFollowUpPrompt={
+                                      !streaming && isLastAssistant
+                                        ? (followUp) => void handleSend(followUp)
+                                        : undefined
+                                    }
+                                    onAddVisualTasks={addTasksHandler}
+                                  />
+                                  {isActiveStreamMsg && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="inline-block mt-1 h-4 w-2 align-middle bg-[#1F6FFF] animate-pulse rounded-[1px]"
+                                    />
+                                  )}
+                                </div>
+                              );
+                            })()
+                          )}
 
-                        {msg.citations && msg.citations.length > 0 && (
-                          <div className="mt-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#111114] p-3.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                              <div className="flex items-center gap-2">
-                                <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                                  <ShieldCheck className="h-3.5 w-3.5" />
+                          {msg.citations && msg.citations.length > 0 && (
+                            <div className="mt-3 sm:ml-7 rounded-2xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-surface)] p-3.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                                <div className="flex items-center gap-2">
+                                  <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                                  <p className="text-xs font-semibold text-[var(--zapp-text-primary)]">
+                                    Sources ({msg.citations.length})
+                                  </p>
+                                </div>
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-500">
+                                  <Globe className="h-3 w-3" />
+                                  Verified web findings
                                 </span>
-                                <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                                  Verified Web Findings ({msg.citations.length})
-                                </p>
                               </div>
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 border border-emerald-500/20">
-                                <Globe className="h-3 w-3" />
-                                Live Verified Sources
-                              </span>
-                            </div>
-                            <div className="space-y-2.5">
-                              {msg.citations.map((cite, cIdx) => {
-                                const safeHref = /^https?:\/\//i.test(cite.url || '') ? cite.url : null;
-                                const sourceLabel = cite.sourceName || (() => {
-                                  try {
-                                    return new URL(cite.url).hostname.replace(/^www\./, '');
-                                  } catch {
-                                    return 'Verified Source';
-                                  }
-                                })();
-                                const accessedDate = formatAccessedDateSa(cite.accessedAt);
-                                const titleText = cite.title || sourceLabel;
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {msg.citations.map((cite, cIdx) => {
+                                  const safeHref = /^https?:\/\//i.test(cite.url || '') ? cite.url : null;
+                                  const sourceLabel =
+                                    cite.sourceName ||
+                                    (() => {
+                                      try {
+                                        return new URL(cite.url).hostname.replace(/^www\./, '');
+                                      } catch {
+                                        return 'Verified Source';
+                                      }
+                                    })();
+                                  const accessedDate = formatAccessedDateSa(cite.accessedAt);
+                                  const titleText = cite.title || sourceLabel;
 
-                                return (
-                                  <div
-                                    key={`${cite.url}-${cIdx}`}
-                                    className="rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-3 transition-colors hover:border-blue-500/40"
-                                  >
-                                    <div className="flex items-start justify-between gap-2">
-                                      <div className="min-w-0 flex-1">
-                                        <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                                          <span className="inline-flex items-center gap-1 rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-700 dark:text-zinc-300">
-                                            [{cIdx + 1}] {sourceLabel}
-                                          </span>
-                                          <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                                            <Check className="h-3 w-3" /> Verified
-                                          </span>
-                                          {cite.isOfficialSa && (
-                                            <span className="inline-flex items-center rounded bg-blue-500/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400 border border-blue-500/20">
-                                              Official SA
+                                  return (
+                                    <div
+                                      key={`${cite.url}-${cIdx}`}
+                                      className="rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-elevated)]/50 p-2.5 transition-colors hover:border-[#1F6FFF]/40"
+                                    >
+                                      <div className="flex items-start justify-between gap-2">
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--zapp-text-muted)]">
+                                            <span className="font-mono font-semibold text-[var(--zapp-text-primary)]">
+                                              [{cIdx + 1}] {sourceLabel}
                                             </span>
-                                          )}
-                                          {(cite.publishedAt || accessedDate) && (
-                                            <span className="text-[11px] font-mono tabular-nums text-zinc-400 dark:text-zinc-500">
-                                              {cite.publishedAt || `Checked ${accessedDate}`}
-                                            </span>
-                                          )}
+                                            {cite.isOfficialSa && (
+                                              <span className="text-[#1F6FFF] font-medium">Official SA</span>
+                                            )}
+                                            {(cite.publishedAt || accessedDate) && (
+                                              <span className="font-mono tabular-nums">
+                                                {cite.publishedAt || accessedDate}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <h4 className="mt-1 text-xs font-medium text-[var(--zapp-text-primary)] line-clamp-2 leading-snug">
+                                            {titleText}
+                                          </h4>
                                         </div>
-                                        <h4 className="text-xs sm:text-[13px] font-semibold text-zinc-900 dark:text-zinc-100 leading-snug">
-                                          {titleText}
-                                        </h4>
+                                        {safeHref && (
+                                          <a
+                                            href={safeHref}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title={`Open source: ${safeHref}`}
+                                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--zapp-border)] text-[var(--zapp-text-secondary)] hover:border-[#1F6FFF] hover:text-[#1F6FFF] transition-colors"
+                                          >
+                                            <ExternalLink className="h-3.5 w-3.5" />
+                                          </a>
+                                        )}
                                       </div>
-                                      {safeHref && (
-                                        <a
-                                          href={safeHref}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          title={`Open source: ${safeHref}`}
-                                          className="inline-flex items-center gap-1 shrink-0 rounded-md border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-                                        >
-                                          <span>Source</span>
-                                          <ExternalLink className="h-3 w-3" />
-                                        </a>
-                                      )}
                                     </div>
-                                    {cite.snippet && (
-                                      <p className="mt-1.5 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
-                                        {cite.snippet}
-                                      </p>
-                                    )}
-                                  </div>
-                                );
-                              })}
+                                  );
+                                })}
+                              </div>
                             </div>
-                          </div>
-                        )}
+                          )}
 
-                        {!isActiveStreamMsg && (
-                          <div className="flex flex-wrap items-center gap-1 pt-1">
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyMessage(msg.id, msg.content)}
-                              title="Copy response"
-                              className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-                            >
-                              {copiedId === msg.id ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                              <span>{copiedId === msg.id ? 'Copied' : 'Copy'}</span>
-                            </button>
-
-                            {isLastAssistant && !streaming && (
+                          {!isActiveStreamMsg && (
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5 sm:pl-7">
                               <button
                                 type="button"
-                                onClick={() => void handleSend('', selectedPreset, true)}
-                                title="Regenerate response"
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                                onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                                title="Copy response"
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--zapp-text-muted)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)] transition-colors"
                               >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                                <span>Regenerate</span>
+                                {copiedId === msg.id ? (
+                                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" />
+                                )}
+                                <span>{copiedId === msg.id ? 'Copied' : 'Copy'}</span>
                               </button>
-                            )}
 
-                            <button
-                              type="button"
-                              onClick={() => void handleFeedback(msg, 1)}
-                              aria-label="Thumbs up"
-                              className={`inline-flex items-center rounded-md p-1.5 transition-colors ${
-                                msg.feedback === 1
-                                  ? 'text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/40'
-                                  : 'text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800'
-                              }`}
-                            >
-                              <ThumbsUp className="h-3.5 w-3.5" />
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => void handleFeedback(msg, -1)}
-                              aria-label="Thumbs down"
-                              className={`inline-flex items-center rounded-md p-1.5 transition-colors ${
-                                msg.feedback === -1
-                                  ? 'text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40'
-                                  : 'text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800'
-                              }`}
-                            >
-                              <ThumbsDown className="h-3.5 w-3.5" />
-                            </button>
-
-                            {memoryFeatureEnabled && user.memory_enabled && (
-                              <button
-                                type="button"
-                                onClick={() => void handleSaveMemorySnippet(msg)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-                              >
-                                <BookmarkPlus className="h-3.5 w-3.5" />
-                                <span>{savedMemId === msg.id ? 'Saved to memory' : 'Save memory'}</span>
-                              </button>
-                            )}
-
-                            {!msg.id.startsWith('aborted-') && !msg.id.startsWith('failed-') && !msg.id.startsWith('temp-') && (
-                              <div className="relative" data-export-menu-root="true">
+                              {isLastAssistant && !streaming && (
                                 <button
                                   type="button"
-                                  disabled={exportingMsgId === msg.id}
-                                  aria-expanded={openExportMenuId === msg.id}
-                                  aria-haspopup="menu"
-                                  onClick={() =>
-                                    setOpenExportMenuId((prev) => (prev === msg.id ? null : msg.id))
-                                  }
-                                  className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0"
+                                  onClick={() => void handleSend('', selectedPreset, true)}
+                                  title="Regenerate response"
+                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--zapp-text-muted)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)] transition-colors"
                                 >
-                                  <Download className="h-3.5 w-3.5" />
-                                  <span>
-                                    {exportingMsgId === msg.id
-                                      ? 'Exporting...'
-                                      : exportSuccessMsgId === msg.id
-                                      ? 'Exported'
-                                      : 'Export as'}
-                                  </span>
-                                  <ChevronDown className="h-3 w-3 opacity-70" />
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                  <span>Regenerate</span>
                                 </button>
+                              )}
 
-                                {openExportMenuId === msg.id && (
-                                  <div
-                                    role="menu"
-                                    aria-label="Export response format"
-                                    className="absolute left-0 bottom-full mb-1 z-20 w-44 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] p-1 shadow-lg"
-                                  >
-                                    {(
-                                      [
-                                        { format: 'csv', label: 'CSV (ZAR & DD/MM/YYYY)' },
-                                        { format: 'pdf', label: 'PDF (MCY Header)' },
-                                        { format: 'json', label: 'JSON (Structured)' },
-                                      ] as Array<{ format: ExportFormat; label: string }>
-                                    ).map((opt) => (
-                                      <button
-                                        key={opt.format}
-                                        type="button"
-                                        role="menuitem"
-                                        onClick={() => void handleExportMessage(msg.id, opt.format)}
-                                        className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                              <button
+                                type="button"
+                                onClick={() => void handleFeedback(msg, 1)}
+                                aria-label="Thumbs up"
+                                className={`inline-flex items-center rounded-lg p-1.5 transition-colors ${
+                                  msg.feedback === 1
+                                    ? 'text-[#1F6FFF] bg-[#1F6FFF]/12'
+                                    : 'text-[var(--zapp-text-muted)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)]'
+                                }`}
+                              >
+                                <ThumbsUp className="h-3.5 w-3.5" />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => void handleFeedback(msg, -1)}
+                                aria-label="Thumbs down"
+                                className={`inline-flex items-center rounded-lg p-1.5 transition-colors ${
+                                  msg.feedback === -1
+                                    ? 'text-red-500 bg-red-500/12'
+                                    : 'text-[var(--zapp-text-muted)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)]'
+                                }`}
+                              >
+                                <ThumbsDown className="h-3.5 w-3.5" />
+                              </button>
+
+                              {memoryFeatureEnabled && user.memory_enabled && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSaveMemorySnippet(msg)}
+                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--zapp-text-muted)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)] transition-colors"
+                                >
+                                  <BookmarkPlus className="h-3.5 w-3.5" />
+                                  <span>{savedMemId === msg.id ? 'Saved' : 'Save'}</span>
+                                </button>
+                              )}
+
+                              {!msg.id.startsWith('aborted-') &&
+                                !msg.id.startsWith('failed-') &&
+                                !msg.id.startsWith('temp-') && (
+                                  <div className="relative" data-export-menu-root="true">
+                                    <button
+                                      type="button"
+                                      disabled={exportingMsgId === msg.id}
+                                      aria-expanded={openExportMenuId === msg.id}
+                                      aria-haspopup="menu"
+                                      onClick={() =>
+                                        setOpenExportMenuId((prev) => (prev === msg.id ? null : msg.id))
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--zapp-text-muted)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)] transition-colors whitespace-nowrap shrink-0"
+                                    >
+                                      <Download className="h-3.5 w-3.5" />
+                                      <span>
+                                        {exportingMsgId === msg.id
+                                          ? 'Exporting...'
+                                          : exportSuccessMsgId === msg.id
+                                          ? 'Exported'
+                                          : 'Export'}
+                                      </span>
+                                      <ChevronDown className="h-3 w-3 opacity-70" />
+                                    </button>
+
+                                    {openExportMenuId === msg.id && (
+                                      <div
+                                        role="menu"
+                                        aria-label="Export response format"
+                                        className="absolute left-0 bottom-full mb-1 z-20 w-44 rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-sheet)] p-1 shadow-xl"
                                       >
-                                        <span>{opt.label}</span>
-                                        <span className="font-mono text-[10px] uppercase text-zinc-400">
-                                          {opt.format}
-                                        </span>
-                                      </button>
-                                    ))}
+                                        {(
+                                          [
+                                            { format: 'csv', label: 'CSV (ZAR & DD/MM/YYYY)' },
+                                            { format: 'pdf', label: 'PDF (MCY Header)' },
+                                            { format: 'json', label: 'JSON (Structured)' },
+                                          ] as Array<{ format: ExportFormat; label: string }>
+                                        ).map((opt) => (
+                                          <button
+                                            key={opt.format}
+                                            type="button"
+                                            role="menuitem"
+                                            onClick={() => void handleExportMessage(msg.id, opt.format)}
+                                            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--zapp-text-primary)] hover:bg-[var(--zapp-bg-elevated)]"
+                                          >
+                                            <span>{opt.label}</span>
+                                            <span className="font-mono text-[10px] uppercase text-[var(--zapp-text-muted)]">
+                                              {opt.format}
+                                            </span>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
                                   </div>
                                 )}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
 
-              <div ref={messagesEndRef} />
-            </div>
-          )}
+                <div ref={messagesEndRef} />
+              </div>
+            )}
+          </div>
         </div>
+
+        {/* Floating Jump-to-Latest Button */}
+        {showScrollBottom && (
+          <div className="pointer-events-none absolute bottom-32 left-0 right-0 flex justify-center z-20">
+            <button
+              type="button"
+              onClick={() => {
+                isAtBottomRef.current = true;
+                setShowScrollBottom(false);
+                messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+              }}
+              aria-label="Scroll to latest message"
+              className="pointer-events-auto inline-flex h-9 w-9 items-center justify-center rounded-full border border-[var(--zapp-border)] bg-[var(--zapp-bg-sheet)] text-[var(--zapp-text-primary)] shadow-lg hover:border-[#1F6FFF] transition-colors"
+            >
+              <ArrowDown className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Composer */}
+        <Composer
+          input={input}
+          onChangeInput={setInput}
+          onKeyDown={handleKeyDown}
+          textareaRef={textareaRef}
+          listening={listening}
+          onToggleVoice={toggleVoiceInput}
+          webResearchEnabled={webResearchEnabled}
+          webSearchToggle={webSearchToggle}
+          onToggleWebSearch={() => {
+            const next = !webSearchToggle;
+            setWebSearchToggle(next);
+            const shouldSwitchPreset = !next && selectedPreset === 'zapp-research';
+            if (shouldSwitchPreset) {
+              onChangePreset('zapp-fast');
+            }
+            if (activeConversation) {
+              void api
+                .updateConversation(activeConversation.id, {
+                  research_enabled: next,
+                  ...(shouldSwitchPreset ? { preset: 'zapp-fast' } : {}),
+                })
+                .then(() => onConversationCreatedOrUpdated(activeConversation.id))
+                .catch(() => {});
+            }
+          }}
+          uploading={uploading}
+          streaming={streaming}
+          onStop={handleStop}
+          onSend={() => void handleSend()}
+          attachments={attachments}
+          onUploadFiles={(e, isImagePicker) => void handleUploadFiles(e, isImagePicker)}
+          onRemoveAttachment={handleRemoveAttachment}
+          pastedContents={pastedContents}
+          onAddPastedContent={(item) => setPastedContents((prev) => [...prev, item])}
+          onRemovePastedContent={(id) => setPastedContents((prev) => prev.filter((p) => p.id !== id))}
+          errorBanner={errorBanner}
+          errorAction={errorAction}
+          selectedPreset={selectedPreset}
+          activeModelLabel={fullComposerModelLabel}
+          onOpenModelSheet={() => setModelSheetOpen(true)}
+          onSwitchFast={() => {
+            onChangePreset('zapp-fast');
+            setErrorBanner('');
+            setErrorAction(null);
+          }}
+          onOpenBilling={onOpenBilling}
+          lastFailedAttempt={lastFailedAttempt}
+          onRetry={() => {
+            if (lastFailedAttempt) {
+              void handleSend(
+                lastFailedAttempt.prompt,
+                lastFailedAttempt.preset,
+                lastFailedAttempt.regenerate,
+                true
+              );
+            }
+          }}
+          onDismissError={() => {
+            setErrorBanner('');
+            setErrorAction(null);
+          }}
+          voiceNotice={voiceNotice}
+          onDismissVoiceNotice={() => setVoiceNotice('')}
+        />
       </div>
 
-      {/* Composer + Suggestion Carousel */}
-      <Composer
-        input={input}
-        onChangeInput={setInput}
-        onKeyDown={handleKeyDown}
-        textareaRef={textareaRef}
-        listening={listening}
-        onToggleVoice={toggleVoiceInput}
-        webResearchEnabled={webResearchEnabled}
-        webSearchToggle={webSearchToggle}
-        onToggleWebSearch={() => {
-          const next = !webSearchToggle;
-          setWebSearchToggle(next);
-          const shouldSwitchPreset = !next && selectedPreset === 'zapp-research';
-          if (shouldSwitchPreset) {
-            onChangePreset('zapp-fast');
-          }
-          if (activeConversation) {
-            void api
-              .updateConversation(activeConversation.id, {
-                research_enabled: next,
-                ...(shouldSwitchPreset ? { preset: 'zapp-fast' } : {}),
-              })
-              .then(() => onConversationCreatedOrUpdated(activeConversation.id))
-              .catch(() => {});
-          }
-        }}
-        uploading={uploading}
-        streaming={streaming}
-        onStop={handleStop}
-        onSend={() => void handleSend()}
-        attachments={attachments}
-        onUploadFiles={(e, isImagePicker) => void handleUploadFiles(e, isImagePicker)}
-        onRemoveAttachment={handleRemoveAttachment}
-        pastedContents={pastedContents}
-        onAddPastedContent={(item) => setPastedContents((prev) => [...prev, item])}
-        onRemovePastedContent={(id) => setPastedContents((prev) => prev.filter((p) => p.id !== id))}
-        errorBanner={errorBanner}
-        errorAction={errorAction}
+      {user.role === 'admin' && (
+        <WorkspaceSheet
+          open={workspaceSheetOpen}
+          onClose={() => setWorkspaceSheetOpen(false)}
+          workspaces={workspaces}
+          agents={agents}
+          activeWorkspaceId={selectedWorkspaceId}
+          activeMode={selectedOrchestrationMode}
+          onSelectWorkspace={onChangeWorkspace}
+          onSelectMode={onChangeOrchestrationMode}
+          onWorkspacesChanged={onRefreshWorkspaces}
+        />
+      )}
+
+      <ModelSheet
+        open={isModelSheetOpen}
+        onClose={closeModelSheet}
+        presets={presets}
         selectedPreset={selectedPreset}
-        onSwitchFast={() => {
-          onChangePreset('zapp-fast');
-          setErrorBanner('');
-          setErrorAction(null);
+        selectedProfile={selectedPublicProfile}
+        isAdmin={user.role === 'admin'}
+        selectedProviderOverride={adminProviderOverride}
+        onSelectProviderOverride={(providerId, label) => {
+          setAdminProviderOverride(providerId);
+          setAdminProviderLabel(label || null);
+        }}
+        onSelectPreset={(preset) => {
+          setSelectedPublicProfile(
+            preset === 'zapp-reason'
+              ? 'advanced'
+              : preset === 'zapp-research'
+              ? 'research'
+              : 'instant'
+          );
+          handleSelectPreset(preset);
+        }}
+        onSelectProfile={(profile, backingPreset) => {
+          setSelectedPublicProfile(profile);
+          handleSelectPreset(backingPreset);
         }}
         onOpenBilling={onOpenBilling}
-        lastFailedAttempt={lastFailedAttempt}
-        onRetry={() => {
-          if (lastFailedAttempt) {
-            void handleSend(
-              lastFailedAttempt.prompt,
-              lastFailedAttempt.preset,
-              lastFailedAttempt.regenerate,
-              true
-            );
-          }
-        }}
-        onDismissError={() => {
-          setErrorBanner('');
-          setErrorAction(null);
-        }}
-        voiceNotice={voiceNotice}
-        onDismissVoiceNotice={() => setVoiceNotice('')}
-        isEmpty={isEmpty}
-        suggestions={activeSuggestions}
-        onSelectSuggestion={(item) => void handleSend(item.prompt, item.preset)}
       />
-    </div>
 
-    {user.role === 'admin' && (
-      <WorkspaceSheet
-        open={workspaceSheetOpen}
-        onClose={() => setWorkspaceSheetOpen(false)}
-        workspaces={workspaces}
-        agents={agents}
-        activeWorkspaceId={selectedWorkspaceId}
-        activeMode={selectedOrchestrationMode}
-        onSelectWorkspace={onChangeWorkspace}
-        onSelectMode={onChangeOrchestrationMode}
-        onWorkspacesChanged={onRefreshWorkspaces}
+      <ProjectTrackerPanel
+        open={trackerOpen}
+        onClose={() => setTrackerOpen(false)}
+        tasks={tasks}
+        projectId={activeScopeProjectId}
+        conversationId={activeScopeConversationId}
+        onTasksChanged={refreshTasks}
+        onInsertHandoffToChat={(md) => {
+          setInput(md);
+          setTimeout(() => textareaRef.current?.focus(), 50);
+        }}
       />
-    )}
-
-    <ModelSheet
-      open={modelSheetOpen}
-      onClose={() => setModelSheetOpen(false)}
-      presets={presets}
-      selectedPreset={selectedPreset}
-      selectedProfile={selectedPublicProfile}
-      onSelectPreset={(preset) => {
-        setSelectedPublicProfile(
-          preset === 'zapp-reason'
-            ? 'advanced'
-            : preset === 'zapp-research'
-            ? 'research'
-            : 'instant'
-        );
-        handleSelectPreset(preset);
-      }}
-      onSelectProfile={(profile, backingPreset) => {
-        setSelectedPublicProfile(profile);
-        handleSelectPreset(backingPreset);
-      }}
-      onOpenBilling={onOpenBilling}
-    />
-
-    <ProjectTrackerPanel
-      open={trackerOpen}
-      onClose={() => setTrackerOpen(false)}
-      tasks={tasks}
-      projectId={activeScopeProjectId}
-      conversationId={activeScopeConversationId}
-      onTasksChanged={refreshTasks}
-      onInsertHandoffToChat={(md) => {
-        setInput(md);
-        setTimeout(() => textareaRef.current?.focus(), 50);
-      }}
-    />
     </div>
   );
 }

@@ -10,3 +10,5 @@ coverage/
 !.env.example
 artifacts/
 apk-output/
+backups/
+tmp-sim/

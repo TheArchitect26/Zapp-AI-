@@ -31,11 +31,11 @@ export const DEPRECATED_GEMINI_MODELS = new Set([
  * Dynamic discovery ALWAYS verifies availability and filters out deprecated models.
  */
 const GEMINI_TIER_PREFERENCE: Record<McyTaskTier, string[]> = {
-  deep_reasoning: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-helium'],
-  coding: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-helium'],
-  multimodal: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-live', 'gemini-helium'],
-  fast: ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
-  general: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-helium', 'gemini-3.5-flash-lite'],
+  deep_reasoning: ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-3.5-flash-lite', 'gemini-helium'],
+  coding: ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite', 'gemini-4-argon', 'gemini-helium'],
+  multimodal: ['gemini-3.8-flash', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-live', 'gemini-3.5-flash-lite', 'gemini-helium'],
+  fast: ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-helium', 'gemini-3.8-flash'],
+  general: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-neon', 'gemini-3.1-flash-lite', 'gemini-helium'],
 };
 
 const OPENAI_COMPAT_DISCOVERY_URLS: Record<string, string> = {
@@ -133,7 +133,7 @@ function scoreModelForTier(model: DiscoveredModelEntry, tier: McyTaskTier): numb
   if (model.providerId === 'gemini') {
     const pref = GEMINI_TIER_PREFERENCE[tier];
     const idx = pref.findIndex((p) => id === p || id.startsWith(p));
-    if (idx >= 0) score += 100 - idx * 12;
+    if (idx >= 0) score += 200 - idx * 35;
   }
 
   if (model.providerId === 'openrouter') {

@@ -30,6 +30,7 @@ import {
   calculateModelCostUsd,
   getModelCapabilities,
   getProviderCatalog,
+  getProviderDiagnostics,
   sanitizeErrorMessage,
 } from './registry.ts';
 import {
@@ -1195,17 +1196,46 @@ export function simulateRoutingDecision(params: {
   };
 }
 
-export async function testProviderConnection(providerId: ProviderId): Promise<{ success: boolean; latencyMs: number; message: string }> {
+export async function testProviderConnection(
+  providerId: ProviderId
+): Promise<{
+  success: boolean;
+  latencyMs: number;
+  message: string;
+  status?: 'ready' | 'unconfigured' | 'disabled';
+  requiredEnvVars?: string[];
+  missingEnvVars?: string[];
+}> {
   const start = Date.now();
   try {
     const adapter = getProviderAdapter(providerId);
     const providers = getProviderCatalog();
+    const openRouterReady = providers.some((p) => p.id === 'openrouter' && p.configured && p.is_enabled);
     const prov = providers.find((p) => p.id === providerId);
-    if (!prov || !prov.configured) {
-      return { success: false, latencyMs: Date.now() - start, message: `Provider ${providerId} is not configured or missing API key.` };
+    if (!prov) {
+      return { success: false, latencyMs: Date.now() - start, message: `Provider ${providerId} is not registered.` };
+    }
+    const diag = getProviderDiagnostics(prov, openRouterReady);
+    if (!prov.configured) {
+      const envList = diag.missingEnvVars.join(', ') || prov.env_var_name;
+      return {
+        success: false,
+        latencyMs: Date.now() - start,
+        status: diag.status,
+        requiredEnvVars: diag.requiredEnvVars,
+        missingEnvVars: diag.missingEnvVars,
+        message: `Unconfigured AI API: missing server env var(s) ${envList}.${diag.openRouterBridgeAvailable ? ' OpenRouter bridge can supply this model family.' : ''}`,
+      };
     }
     if (!prov.is_enabled) {
-      return { success: false, latencyMs: Date.now() - start, message: `Provider ${providerId} is disabled in admin settings.` };
+      return {
+        success: false,
+        latencyMs: Date.now() - start,
+        status: diag.status,
+        requiredEnvVars: diag.requiredEnvVars,
+        missingEnvVars: diag.missingEnvVars,
+        message: `Provider ${providerId} is disabled in admin settings.`,
+      };
     }
     if (!adapter) {
       return { success: false, latencyMs: Date.now() - start, message: `No adapter registered for ${providerId}.` };
@@ -1216,6 +1246,9 @@ export async function testProviderConnection(providerId: ProviderId): Promise<{ 
     return {
       success: healthy,
       latencyMs: latency,
+      status: diag.status,
+      requiredEnvVars: diag.requiredEnvVars,
+      missingEnvVars: diag.missingEnvVars,
       message: healthy
         ? `Successfully connected to ${providerId} (${latency}ms)`
         : `Provider ${providerId} health check failed: ${probe.detail || probe.circuitState}`,

@@ -38,6 +38,7 @@ import {
   sanitizeErrorMessage,
   validateExternalProviderUrl,
 } from './server/ai-engine.ts';
+import { getProviderDiagnostics } from './server/ai/registry.ts';
 import { getAdminBillingDashboard } from './server/billing/analytics.ts';
 import { getAllPlans, getAllTopupPackages, getPlanById } from './server/billing/config.ts';
 import {
@@ -1018,20 +1019,31 @@ app.get('/api/conversations/:id/messages', requireAuth, (req: AuthenticatedReque
   }
   const rows = db
     .prepare(
-      `SELECT id, conversation_id, role, content, knowledge_mode, compliance_triggers_json, citations_json, attachments_json, orchestration_run_id, feedback, latency_ms, created_at FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC`
+      `SELECT id, conversation_id, role, content, knowledge_mode, compliance_triggers_json, citations_json, attachments_json, orchestration_run_id, response_ui_json, feedback, latency_ms, created_at FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC`
     )
     .all(req.params.id, req.user!.id) as Array<Record<string, unknown>>;
 
-  const messages = rows.map((m) => ({
-    ...m,
-    knowledge_mode: m.knowledge_mode === 'live_data' ? 'live_data' : 'baseline_knowledge',
-    compliance_triggers: m.compliance_triggers_json ? JSON.parse(String(m.compliance_triggers_json)) : [],
-    citations: m.citations_json ? JSON.parse(String(m.citations_json)) : [],
-    attachments: m.attachments_json ? JSON.parse(String(m.attachments_json)) : [],
-    orchestration_run: m.orchestration_run_id
-      ? getOrchestrationRunSnapshot(req.user!.id, String(m.orchestration_run_id))
-      : null,
-  }));
+  const messages = rows.map((m) => {
+    let responseUi: unknown = null;
+    if (m.response_ui_json) {
+      try {
+        responseUi = JSON.parse(String(m.response_ui_json));
+      } catch {
+        responseUi = null;
+      }
+    }
+    return {
+      ...m,
+      knowledge_mode: m.knowledge_mode === 'live_data' ? 'live_data' : 'baseline_knowledge',
+      compliance_triggers: m.compliance_triggers_json ? JSON.parse(String(m.compliance_triggers_json)) : [],
+      citations: m.citations_json ? JSON.parse(String(m.citations_json)) : [],
+      attachments: m.attachments_json ? JSON.parse(String(m.attachments_json)) : [],
+      orchestration_run: m.orchestration_run_id
+        ? getOrchestrationRunSnapshot(req.user!.id, String(m.orchestration_run_id))
+        : null,
+      response_ui: responseUi,
+    };
+  });
   res.json({ messages });
 });
 
@@ -1674,9 +1686,11 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     `)
     .get();
 
-  const providers = getProviderCatalog().map((p) => ({
+  const rawProviders = getProviderCatalog();
+  const openRouterReady = rawProviders.some((p) => p.id === 'openrouter' && p.configured && p.is_enabled);
+  const providers = rawProviders.map((p) => ({
     ...p,
-    configured: isProviderKeyConfigured(p.env_var_name) && (p.id !== 'foundry' || Boolean(p.base_url && p.base_url.trim())),
+    ...getProviderDiagnostics(p, openRouterReady),
   }));
   const providerHealth = getAllProviderHealth(providers);
   const capabilities = getModelCapabilities();

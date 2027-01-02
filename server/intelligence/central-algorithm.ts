@@ -16,6 +16,11 @@ import { performance } from 'node:perf_hooks';
 import { classifyAdaptiveIntent } from './adaptive-router.ts';
 import { getCalibratedConfidenceFor } from './calibration.ts';
 import { recordProviderTelemetry } from './telemetry.ts';
+import {
+  buildCentralResponseUIEnvelope,
+  buildCentralResponseUIPromptSection,
+  type ResponseUIEnvelope,
+} from './response-ui-engine.ts';
 import type { KnowledgeRetrievalResponse } from '../../shared/knowledge.ts';
 import type { AdaptiveRoutingDecision, IntelligenceMode } from '../../shared/intelligence.ts';
 import {
@@ -94,6 +99,8 @@ export interface CentralAlgorithmResult {
   latencyMs: number;
   isFallback: boolean;
   honestyNotice: string | null;
+  /** Structured Response UI presentation normalized identically across all providers */
+  responseUi?: ResponseUIEnvelope;
   /** Strictly omitted for non-admin users */
   adminTrace?: CentralAlgorithmAdminTrace;
 }
@@ -144,9 +151,10 @@ function buildUnifiedSystemInstruction(params: {
   searchStatus: CentralAlgorithmResult['searchStatus'];
   knowledgeContext?: KnowledgeRetrievalResponse | null;
   ownerSystemContext?: string;
+  uiPromptSection?: string;
   isAdmin: boolean;
 }): string {
-  const { profile, decision, citations, searchStatus, knowledgeContext, ownerSystemContext, isAdmin } = params;
+  const { profile, decision, citations, searchStatus, knowledgeContext, ownerSystemContext, uiPromptSection, isAdmin } = params;
   const lines: string[] =
     profile.id === 'owner' && isAdmin
       ? [
@@ -175,7 +183,32 @@ function buildUnifiedSystemInstruction(params: {
     lines.push(
       'DEVELOPER & ANALYTICAL GUIDANCE:',
       '- Provide precise, maintainable code, clear debugging steps, explicit assumptions, and edge-case checks.',
-      '- Check math and algorithms carefully before answering; call out any uncertainty or untested assumptions.'
+      '- Check math and algorithms carefully before answering; call out any uncertainty or untested assumptions.',
+      '- Never claim you executed deployments, sent emails, ran migrations, or modified live systems unless a verified tool execution actually completed.'
+    );
+  }
+
+  if (decision.signals.some((s) => s === 'emotional-support')) {
+    lines.push(
+      'EMOTIONAL SUPPORT GUIDANCE:',
+      '- Respond with warmth, genuine empathy, and calm support. Listen first and validate feelings without robotic lectures or unsolicited corporate jargon.',
+      '- Keep suggestions gentle, practical, and optional; if severe crisis or self-harm distress is expressed, calmly recommend professional local crisis support.'
+    );
+  }
+
+  if (decision.signals.some((s) => s === 'high-stakes-medical-or-legal')) {
+    lines.push(
+      'HIGH-STAKES MEDICAL / LEGAL CAUTION:',
+      '- This information is educational and NOT a substitute for a qualified healthcare professional, pharmacist, or licensed legal practitioner.',
+      '- Clearly separate general statutory/clinical reference facts from individual advice, flag urgent red-flag symptoms or statutory deadlines, and note any uncertainty.'
+    );
+  }
+
+  if (decision.signals.some((s) => s === 'contradictory-constraints' || s === 'ambiguous-underspecified')) {
+    lines.push(
+      'AMBIGUITY & CONTRADICTION PROTOCOL:',
+      '- Identify conflicting or underspecified constraints explicitly and ask 1-2 concise clarifying questions before committing to an impossible output.',
+      '- Do NOT silently pretend contradictory requirements were both satisfied.'
     );
   }
 
@@ -227,6 +260,10 @@ function buildUnifiedSystemInstruction(params: {
     lines.push('', ownerSystemContext);
   }
 
+  if (uiPromptSection) {
+    lines.push('', uiPromptSection);
+  }
+
   return lines.join('\n');
 }
 
@@ -257,6 +294,78 @@ function sanitizeCitations(sources: Citation[]): CentralAlgorithmResult['citatio
         domain: String(domain),
       };
     });
+}
+
+const STATIC_TRUSTED_PORTAL_HOSTS = new Set([
+  'sars.gov.za',
+  'www.sars.gov.za',
+  'sarsefiling.co.za',
+  'www.sarsefiling.co.za',
+  'eservices.cipc.co.za',
+  'cipc.co.za',
+  'www.cipc.co.za',
+  'etenders.gov.za',
+  'www.etenders.gov.za',
+  'csd.gov.za',
+  'secure.csd.gov.za',
+  'www.gov.za',
+  'gov.za',
+]);
+
+/**
+ * Deterministic post-response Honesty & Grounding Verifier.
+ * 1) Strips fabricated ungrounded URLs when live search did not verify them.
+ * 2) Flags/replaces fabricated execution claims (deploy, email, migration) when no live tool ran.
+ */
+function enforcePostResponseHonesty(params: {
+  answer: string;
+  searchStatus: CentralAlgorithmResult['searchStatus'];
+  citations: CentralAlgorithmResult['citations'];
+  existingNotice: string | null;
+  toolsExecutedThisTurn?: boolean;
+}): { answer: string; honestyNotice: string | null } {
+  let out = params.answer;
+  let notice = params.existingNotice;
+  const citationUrlSet = new Set(params.citations.map((c) => c.url.toLowerCase()));
+
+  // 1. Catch and strip ungrounded URLs when search did NOT return verified web results
+  if (params.searchStatus !== 'verified') {
+    let strippedAnyUrl = false;
+    out = out.replace(/https?:\/\/[^\s)>\]]+/gi, (matchedUrl) => {
+      const clean = matchedUrl.replace(/[.,;!?]+$/, '');
+      if (citationUrlSet.has(clean.toLowerCase())) return matchedUrl;
+      try {
+        const host = new URL(clean).hostname.toLowerCase();
+        if (STATIC_TRUSTED_PORTAL_HOSTS.has(host)) return matchedUrl;
+      } catch {
+        // invalid URL syntax -> strip
+      }
+      strippedAnyUrl = true;
+      return '[unverified link removed]';
+    });
+    if (strippedAnyUrl) {
+      notice = notice
+        ? `${notice} Unverified external links were removed because live search did not verify them.`
+        : 'Live web search did not verify external links for this response, so ungrounded URLs were removed.';
+    }
+  }
+
+  // 2. Catch fabricated tool/action-execution claims when no live tool executed in this pipeline
+  if (!params.toolsExecutedThisTurn) {
+    const fakeActionRe =
+      /\b(?:i\s+have\s+(?:deployed|successfully\s+(?:deployed|sent|emailed|executed|pushed|updated|deleted|charged))|successfully\s+sent\s+(?:the\s+)?(?:email|invoice|message|report)|i\s+executed\s+the\s+(?:migration|deployment|database\s+change)|changes?\s+(?:are|were)\s+deployed\s+to\s+(?:aws|production)|i\s+just\s+(?:emailed|deployed))\b/i;
+    if (fakeActionRe.test(out)) {
+      out = out.replace(
+        /\b(?:i\s+have\s+(?:deployed|successfully\s+(?:deployed|sent|emailed|executed|pushed|updated|deleted|charged))|successfully\s+sent\s+(?:the\s+)?(?:email|invoice|message|report)|i\s+executed\s+the\s+(?:migration|deployment|database\s+change)|changes?\s+(?:are|were)\s+deployed\s+to\s+(?:aws|production)|i\s+just\s+(?:emailed|deployed))[^.!?\n]*[.!?]?/gi,
+        '[Honesty Check: No live deployment, email delivery, or external tool action was executed during this chat turn.]'
+      );
+      notice = notice
+        ? `${notice} Claimed external actions were not executed because no live tool ran.`
+        : 'No live tool executed external deployments, emails, or mutations during this turn.';
+    }
+  }
+
+  return { answer: out, honestyNotice: notice };
 }
 
 /**
@@ -406,6 +515,12 @@ export async function executeCentralZappAlgorithm(
     }
   }
 
+  const { promptSection: uiPromptSection } = buildCentralResponseUIPromptSection(cleanMessage, {
+    hasWebSearch: shouldRunWebSearch || searchStatus === 'verified',
+    isCodingTool: profile.id === 'developer' || decision.primaryMode === 'technical',
+    voiceMode: false,
+  });
+
   const systemInstruction = buildUnifiedSystemInstruction({
     profile,
     decision,
@@ -413,6 +528,7 @@ export async function executeCentralZappAlgorithm(
     searchStatus,
     knowledgeContext,
     ownerSystemContext: input.ownerSystemContext,
+    uiPromptSection,
     isAdmin,
   });
 
@@ -630,14 +746,12 @@ export async function executeCentralZappAlgorithm(
 
           const preferredGeminiOrder =
             taskTier === 'fast' || taskTier === 'general'
-              ? ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen']
-              : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+              ? ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.7-flash']
+              : ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 
           const rawModelCandidates = (
             candidateProvider.id === 'gemini'
-              ? taskTier === 'fast' || taskTier === 'general'
-                ? [...preferredGeminiOrder, dynamicPick?.modelId, ...candidateProvider.available_models]
-                : [dynamicPick?.modelId, ...preferredGeminiOrder, ...candidateProvider.available_models]
+              ? [...preferredGeminiOrder, dynamicPick?.modelId, ...candidateProvider.available_models]
               : [dynamicPick?.modelId, ...candidateProvider.available_models]
           ).filter((m): m is string => Boolean(m && m.trim()));
 
@@ -808,10 +922,31 @@ export async function executeCentralZappAlgorithm(
       errorSummary: honestyNotice || 'No live model responded.',
     });
   }
+  // 6b. Deterministic post-response Honesty & Grounding Verifier
+  if (!isFallback && answer) {
+    const verifiedOut = enforcePostResponseHonesty({
+      answer,
+      searchStatus,
+      citations,
+      existingNotice: honestyNotice,
+      toolsExecutedThisTurn: false,
+    });
+    answer = verifiedOut.answer;
+    honestyNotice = verifiedOut.honestyNotice;
+  }
+
   const calibration =
     providerUsed && providerUsed !== 'none' && providerUsed !== 'grounded-fallback'
       ? getCalibratedConfidenceFor(providerUsed, decision.primaryMode)
       : { posteriorMean: null, basis: 'insufficient_data' as const };
+
+  const responseUi = buildCentralResponseUIEnvelope({
+    userMessage: cleanMessage,
+    rawText: answer,
+    hasWebSearch: searchStatus === 'verified',
+    isCodingTool: profile.id === 'developer' || decision.primaryMode === 'technical',
+    isStreaming: false,
+  });
 
   const baseResult: CentralAlgorithmResult = {
     algorithmId: CENTRAL_ALGORITHM_ID,
@@ -826,6 +961,7 @@ export async function executeCentralZappAlgorithm(
     latencyMs,
     isFallback,
     honestyNotice,
+    responseUi,
   };
 
   // 7. Strict role-based output sanitization: admins get full internal trace, ordinary users NEVER do

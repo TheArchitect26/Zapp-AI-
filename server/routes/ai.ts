@@ -9,6 +9,7 @@ import {
   getProviderCatalog,
   ProviderNotConfiguredError,
 } from '../ai-engine.ts';
+import { getProviderDiagnostics } from '../ai/registry.ts';
 import { recordAuditLog } from '../services/audit-service.ts';
 import {
   ChatRequestError,
@@ -83,6 +84,7 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
       attachmentIds?: string[];
       webResearch?: boolean;
       regenerate?: boolean;
+      editMessageId?: string;
       workspaceId?: string | null;
       orchestrationMode?: string;
     };
@@ -101,6 +103,7 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
         attachmentIds: body.attachmentIds,
         webResearch: body.webResearch,
         regenerate: body.regenerate,
+        editMessageId: typeof body.editMessageId === 'string' ? body.editMessageId : undefined,
         workspaceId: isAdmin ? body.workspaceId : undefined,
         orchestrationMode: isAdmin ? parseOptionalMode(body.orchestrationMode) : 'auto',
         googleWorkspaceToken,
@@ -140,6 +143,7 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
       attachmentIds?: string[];
       webResearch?: boolean;
       regenerate?: boolean;
+      editMessageId?: string;
       workspaceId?: string | null;
       orchestrationMode?: string;
     };
@@ -159,6 +163,7 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
           attachmentIds: body.attachmentIds,
           webResearch: body.webResearch,
           regenerate: body.regenerate,
+          editMessageId: typeof body.editMessageId === 'string' ? body.editMessageId : undefined,
           workspaceId: isAdmin ? body.workspaceId : undefined,
           orchestrationMode: isAdmin ? parseOptionalMode(body.orchestrationMode) : 'auto',
           googleWorkspaceToken,
@@ -319,14 +324,22 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
 
   router.get('/providers', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res) => {
     const config = getOrchestrationConfig();
-    const providers = getProviderCatalog().map((p) => {
+    const catalog = getProviderCatalog();
+    const openRouterProvRaw = catalog.find((p) => p.id === 'openrouter');
+    const openRouterReady = Boolean(openRouterProvRaw?.is_enabled && openRouterProvRaw?.configured);
+    const providers = catalog.map((p) => {
       const adapter = getProviderAdapter(p.id);
+      const diag = getProviderDiagnostics(p, openRouterReady);
       return {
         id: p.id,
         displayName: p.display_name,
         enabled: Boolean(p.is_enabled),
         configured: p.configured,
         priority: p.priority,
+        status: diag.status,
+        requiredEnvVars: diag.requiredEnvVars,
+        missingEnvVars: diag.missingEnvVars,
+        openRouterBridgeAvailable: diag.openRouterBridgeAvailable,
         supportsStreaming: adapter?.supportsStreaming ?? true,
         modalities: (['text', 'image', 'pdf', 'search', 'streaming'] as const).filter((m) =>
           adapter?.supportsModality(m)
@@ -356,6 +369,12 @@ export function createAiRouter(checkRateLimit: (key: string, maxRequests: number
         defaultProvider: config.defaultProvider,
         enableFreeModelRouting: config.enableFreeModelRouting,
         allowPaidFallback: config.allowPaidFallback,
+      },
+      diagnostics: {
+        totalCount: providers.length,
+        readyCount: providers.filter((p) => p.status === 'ready').length,
+        unconfiguredCount: providers.filter((p) => p.status === 'unconfigured').length,
+        disabledCount: providers.filter((p) => p.status === 'disabled').length,
       },
       providers,
       capabilities,

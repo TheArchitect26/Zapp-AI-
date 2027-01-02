@@ -94,9 +94,27 @@ function cleanClause(raw: string): string {
   );
 }
 
+function extractRetractedSlotKeys(userMessage: string): string[] {
+  const lower = normalizeText(userMessage).toLowerCase();
+  const slots: string[] = [];
+  if (/\b(stop\s+calling\s+me|forget\s+my\s+name|don'?t\s+call\s+me)\b/i.test(lower)) {
+    slots.push('Preferred name:');
+  }
+  if (/\b(forget\s+my\s+(?:previous\s+)?(?:role|job|background|profession)|i\s+no\s+longer\s+work\s+as)\b/i.test(lower)) {
+    slots.push('User background/role:');
+  }
+  if (/\b(forget\s+my\s+(?:location|city|address)|i\s+no\s+longer\s+(?:live|stay)\s+in)\b/i.test(lower)) {
+    slots.push('User location:');
+  }
+  if (/\b(forget\s+my\s+(?:tech\s+)?stack)\b/i.test(lower)) {
+    slots.push('Primary tech stack:');
+  }
+  return slots;
+}
+
 function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] {
   const text = normalizeText(userMessage);
-  if (text.length < 8 || BLOCKED_BRAND_PATTERN.test(text)) {
+  if (text.length < 8) {
     return [];
   }
 
@@ -109,7 +127,7 @@ function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] 
   );
   if (explicitMatch?.[1]) {
     const fact = cleanClause(explicitMatch[1]);
-    if (fact.length >= 6 && !/\b(password|pin|otp|cvv|card number|secret key)\b/i.test(fact)) {
+    if (fact.length >= 6 && !/\b(password|pin|otp|cvv|card number|secret key)\b/i.test(fact) && !BLOCKED_BRAND_PATTERN.test(fact)) {
       candidates.push({
         category: 'preference',
         content: `User asked to remember: ${fact}`,
@@ -118,32 +136,36 @@ function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] 
     }
   }
 
-  // 2. Name / Preferred address
-  const nameMatch = text.match(/\b(?:my name is|call me|i'?m called)\s+([A-Z][a-zA-Z'-]{1,30}(?:\s+[A-Z][a-zA-Z'-]{1,30})?)\b/);
-  if (nameMatch?.[1]) {
-    const candidateName = nameMatch[1].trim();
-    if (!/^(a|an|the|not|here|looking|trying|building|working|using)$/i.test(candidateName)) {
-      candidates.push({
-        category: 'profile',
-        slotKey: 'Preferred name:',
-        content: `Preferred name: ${candidateName}`,
-        confidence: 0.94,
-      });
+  // 2. Name / Preferred address (never match "stop calling me ...")
+  if (!/\bstop\s+calling\s+me\b/i.test(lower)) {
+    const nameMatch = text.match(/\b(?:[Mm]y\s+name\s+is|[Cc]all\s+me|[Ii]'?m\s+called)\s+([A-Z][a-zA-Z'-]{1,30}(?:\s+[A-Z][a-zA-Z'-]{1,30})?)\b/);
+    if (nameMatch?.[1]) {
+      const candidateName = nameMatch[1].trim();
+      if (!/^(a|an|the|not|here|looking|trying|building|working|using)$/i.test(candidateName)) {
+        candidates.push({
+          category: 'profile',
+          slotKey: 'Preferred name:',
+          content: `Preferred name: ${candidateName}`,
+          confidence: 0.94,
+        });
+      }
     }
   }
 
-  // 3. Location / City / Province
+  // 3. Location / City / Province (including relocations "moved to ...", "relocated to ...")
   const locMatch = text.match(
-    /\b(?:i\s+(?:live|am based|'m based|reside|stay)\s+in|our\s+(?:company|business|office)\s+is\s+(?:in|based in))\s+([A-Za-z][A-Za-z\s,-]{2,55})(?:[.,!?\n]|$|\s+(?:and|so|for|with)\b)/i
+    /\b(?:(?:actually\s+)?(?:i|we)\s+(?:moved|relocated)\s+to|(?:i\s+(?:live|am based|'m based|reside|stay)\s+(?:now\s+)?in)|our\s+(?:company|business|office)\s+is\s+(?:now\s+)?(?:in|based in))\s+([A-Z][A-Za-z-]+(?:\s+[A-Z][A-Za-z-]+){0,2})/i
   );
   if (locMatch?.[1]) {
-    const place = cleanClause(locMatch[1]);
+    const place = cleanClause(
+      locMatch[1].replace(/\s+(?:last|this|next|and|so|for|with|on|today|now)\b.*$/i, '')
+    );
     if (place.length >= 3 && place.length <= 60 && !/\b(trouble|pain|debt|charge|need)\b/i.test(place)) {
       candidates.push({
         category: 'profile',
         slotKey: 'User location:',
         content: `User location: ${place}`,
-        confidence: 0.88,
+        confidence: 0.9,
       });
     }
   }
@@ -157,7 +179,8 @@ function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] 
     if (
       rolePhrase.length >= 4 &&
       rolePhrase.length <= 110 &&
-      !/\b(confused|stuck|looking|trying|asking|curious|tired|happy|sad|new here|bot|human|testing)\b/i.test(rolePhrase)
+      !/\b(confused|stuck|looking|trying|asking|curious|tired|happy|sad|new here|bot|human|testing)\b/i.test(rolePhrase) &&
+      !BLOCKED_BRAND_PATTERN.test(rolePhrase)
     ) {
       candidates.push({
         category: 'profile',
@@ -174,7 +197,7 @@ function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] 
   );
   if (goalMatch?.[1]) {
     const goalPhrase = cleanClause(goalMatch[1]);
-    if (goalPhrase.length >= 6 && goalPhrase.length <= 170) {
+    if (goalPhrase.length >= 6 && goalPhrase.length <= 170 && !BLOCKED_BRAND_PATTERN.test(goalPhrase)) {
       candidates.push({
         category: 'goal',
         content: `Active project/goal: ${goalPhrase}`,
@@ -234,9 +257,9 @@ function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] 
     });
   }
 
-  // 9. Explicit tech stack / currency defaults
+  // 9. Explicit tech stack / currency / language defaults
   const stackMatch = text.match(
-    /\b(?:i\s+(?:usually\s+)?use|our\s+stack\s+is|we\s+use|i\s+prefer\s+coding\s+in)\s+((?:typescript|javascript|react|next\.?js|python|node\.?js|tailwind|sqlite|postgres(?:ql)?|flutter|kotlin|java|c#|php|laravel|django)(?:[\s,/&and]+(?:typescript|javascript|react|next\.?js|python|node\.?js|tailwind|sqlite|postgres(?:ql)?|flutter|kotlin|java|c#|php|laravel|django))*)/i
+    /\b(?:i\s+(?:usually\s+)?use|our\s+stack\s+is|we\s+use|i\s+prefer\s+coding\s+in|switched\s+(?:to|our\s+stack\s+to)|to)\s+((?:typescript|javascript|react|next\.?js|python|node\.?js|tailwind|sqlite|postgres(?:ql)?|flutter|kotlin|java|c#|php|laravel|django)(?:[\s,/&and]+(?:typescript|javascript|react|next\.?js|python|node\.?js|tailwind|sqlite|postgres(?:ql)?|flutter|kotlin|java|c#|php|laravel|django))*)/i
   );
   if (stackMatch?.[1]) {
     candidates.push({
@@ -247,7 +270,7 @@ function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] 
     });
   }
 
-  if (/\b(always\s+use\s+zar|prices?\s+in\s+rands?|quote\s+in\s+zar|use\s+south\s+african\s+rands?)\b/i.test(lower)) {
+  if (/\b(always\s+use\s+zar|prices?\s+in\s+rands?|quote\s+in\s+zar|use\s+south\s+african\s+rands?|prefer\s+zar)\b/i.test(lower)) {
     candidates.push({
       category: 'preference',
       slotKey: 'Preferred currency:',
@@ -265,9 +288,35 @@ function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] 
     });
   }
 
-  // Deduplicate candidates within this single turn
+  const langMatch = text.match(
+    /\b(?:respond|reply|talk|speak|write)\s+(?:to\s+me\s+)?in\s+(English|isiZulu|Zulu|isiXhosa|Xhosa|Afrikaans|Sesotho|Sotho|Setswana|Tswana)\b/i
+  );
+  if (langMatch?.[1]) {
+    const rawL = langMatch[1].toLowerCase();
+    const canonical =
+      rawL === 'zulu' || rawL === 'isizulu'
+        ? 'isiZulu'
+        : rawL === 'xhosa' || rawL === 'isixhosa'
+        ? 'isiXhosa'
+        : rawL === 'sotho' || rawL === 'sesotho'
+        ? 'Sesotho'
+        : rawL === 'tswana' || rawL === 'setswana'
+        ? 'Setswana'
+        : rawL === 'afrikaans'
+        ? 'Afrikaans'
+        : 'English';
+    candidates.push({
+      category: 'preference',
+      slotKey: 'Preferred language:',
+      content: `Preferred language: ${canonical}`,
+      confidence: 0.92,
+    });
+  }
+
+  // Deduplicate and enforce strict anti-vendor-brand memory guard per candidate
   const unique: ExtractedCandidate[] = [];
   for (const c of candidates) {
+    if (BLOCKED_BRAND_PATTERN.test(c.content)) continue;
     const clamped = clampMemoryContent(c.content);
     if (clamped.length < 3 || clamped.length > 500) continue;
     if (unique.some((u) => u.content.toLowerCase() === clamped.toLowerCase() || (c.slotKey && u.slotKey === c.slotKey))) {
@@ -276,7 +325,7 @@ function extractMemoriesFromUserTurn(userMessage: string): ExtractedCandidate[] 
     unique.push({ ...c, content: clamped });
   }
 
-  return unique.slice(0, 4);
+  return unique.slice(0, 6);
 }
 
 function upsertLearnedMemory(
@@ -534,6 +583,15 @@ export function learnFromInteraction(params: {
 
   const now = new Date().toISOString();
   let memoriesUpdated = false;
+
+  // Apply explicit memory retractions first so forgotten facts never linger or contradict
+  const retractedSlots = extractRetractedSlotKeys(userMsg);
+  for (const slotKey of retractedSlots) {
+    const del = db
+      .prepare(`DELETE FROM user_memories WHERE user_id = ? AND LOWER(content) LIKE ?`)
+      .run(params.userId, `${slotKey.toLowerCase()}%`);
+    if (del.changes > 0) memoriesUpdated = true;
+  }
 
   const candidates = extractMemoriesFromUserTurn(userMsg);
   for (const cand of candidates) {

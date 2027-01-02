@@ -27,6 +27,9 @@ import type {
   ProjectItem,
   ProjectTask,
   ProviderId,
+  ResponseIntentCategory,
+  ResponseLayoutMode,
+  ResponseUIEnvelope,
   ReviewMode,
   RoutingSimulationResult,
   SafeUser,
@@ -304,6 +307,31 @@ export const api = {
       features: { webResearch: boolean; memory: boolean; saIntelligence: boolean };
       tools: ToolDefinition[];
     }>('/api/models/presets'),
+
+  getAdminProviders: () =>
+    apiFetch<{
+      policy: { defaultProvider: string; enableFreeModelRouting: boolean; allowPaidFallback: boolean };
+      providers: Array<{
+        id: ProviderId;
+        displayName: string;
+        enabled: boolean;
+        configured: boolean;
+        priority: number;
+        supportsStreaming: boolean;
+        modalities: string[];
+      }>;
+      capabilities: Array<{
+        id: string;
+        provider_id: ProviderId;
+        model_id: string;
+        display_name: string;
+        available: boolean;
+        supports_vision: boolean;
+        supports_search: boolean;
+        is_free_tier: boolean;
+        speed_tier: string;
+      }>;
+    }>('/api/providers'),
 
   getConversations: (params?: { q?: string; archived?: boolean; projectId?: string }) => {
     const qs = new URLSearchParams();
@@ -933,11 +961,30 @@ export const api = {
     }),
   adminDeleteMcpServer: (serverId: string) =>
     apiFetch<{ ok: boolean }>(`/api/admin/mcp/servers/${encodeURIComponent(serverId)}`, { method: 'DELETE' }),
+  adminHealthProbe: () =>
+    apiFetch<{
+      ok: boolean;
+      checkedAt: string;
+      liveProbes?: Array<{
+        providerId: string;
+        configured: boolean;
+        enabled: boolean;
+        reachable: boolean;
+        circuitState: string;
+        latencyMs?: number;
+        detail?: string;
+      }>;
+    }>('/api/ai/health?probe=1'),
   adminTestProvider: (providerId: string) =>
-    apiFetch<{ ok: boolean; latencyMs: number; model?: string; error?: string }>(
-      `/api/admin/providers/${encodeURIComponent(providerId)}/test`,
-      { method: 'POST' }
-    ),
+    apiFetch<{
+      ok: boolean;
+      latencyMs: number;
+      model?: string;
+      error?: string;
+      status?: 'ready' | 'unconfigured' | 'disabled';
+      requiredEnvVars?: string[];
+      missingEnvVars?: string[];
+    }>(`/api/admin/providers/${encodeURIComponent(providerId)}/test`, { method: 'POST' }),
   adminSimulateRouting: (payload: {
     prompt?: string;
     preset?: PresetId;
@@ -1349,11 +1396,13 @@ export async function openChatStream(params: {
   conversationId?: string;
   message: string;
   preset: PresetId;
+  preferredProvider?: ProviderId | null;
   projectId?: string | null;
   toolId?: string | null;
   attachmentIds?: string[];
   webResearch?: boolean;
   regenerate?: boolean;
+  editMessageId?: string;
   workspaceId?: string | null;
   orchestrationMode?: OrchestrationMode | null;
   executionStrategy?: ExecutionStrategy | null;
@@ -1380,11 +1429,13 @@ export async function openChatStream(params: {
         conversationId: params.conversationId,
         message: params.message,
         preset: params.preset,
+        ...(params.preferredProvider ? { preferredProvider: params.preferredProvider } : {}),
         projectId: params.projectId,
         toolId: params.toolId,
         attachmentIds: params.attachmentIds,
         webResearch: params.webResearch,
         regenerate: params.regenerate,
+        ...(params.editMessageId ? { editMessageId: params.editMessageId } : {}),
         workspaceId: params.workspaceId,
         orchestrationMode: params.orchestrationMode,
         executionStrategy: params.executionStrategy,
@@ -1454,6 +1505,11 @@ export async function streamChatRequest(params: {
     searchActive: boolean;
     knowledgeMode?: KnowledgeMode;
     complianceTriggers?: ComplianceReminder[];
+    responseUiPlan?: {
+      category: ResponseIntentCategory;
+      layoutMode: ResponseLayoutMode;
+      suppressVisuals: boolean;
+    };
   }) => void;
   onDelta: (text: string) => void;
   onDone: (done: {
@@ -1463,6 +1519,7 @@ export async function streamChatRequest(params: {
     knowledgeMode?: KnowledgeMode;
     searchExecuted?: boolean;
     complianceTriggers?: ComplianceReminder[];
+    response_ui?: ResponseUIEnvelope;
     trackerUpdated?: boolean;
     trackerAction?: string | null;
     tasks?: ProjectTask[];
@@ -1523,6 +1580,7 @@ export async function streamChatRequest(params: {
               knowledgeMode?: KnowledgeMode;
               searchExecuted?: boolean;
               complianceTriggers?: ComplianceReminder[];
+              response_ui?: ResponseUIEnvelope;
               latencyMs: number;
             }
           );

@@ -1,4 +1,4 @@
-import { LogOut, Sparkles } from 'lucide-react';
+import { LogOut, Settings } from 'lucide-react';
 import type { SafeUser } from '../types';
 import type { WorkspaceSection } from './Sidebar';
 
@@ -51,65 +51,75 @@ export function SidebarFooter({
       : 'bg-[#1F6FFF]';
 
   return (
-    <div className="border-t border-[var(--zapp-border)] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-3 bg-[var(--zapp-bg-surface)]">
-      {/* Plan & Credits Row (No truncation) */}
-      <div className="rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-elevated)] p-3 space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-[13px] font-medium text-[var(--zapp-text-primary)] tabular-nums">
-            <span>{planLabel}</span>
+    <div className="border-t border-[var(--zapp-border)] px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] space-y-2 bg-[var(--zapp-bg-surface)]">
+      {/* Compact Credits & Plan Bar */}
+      <button
+        type="button"
+        onClick={() => {
+          onSelectSection('billing');
+          onCloseMobile();
+        }}
+        className="w-full rounded-xl border border-[var(--zapp-border)] bg-[var(--zapp-bg-elevated)]/70 hover:border-[var(--zapp-border-strong)] px-3 py-2 text-left transition-colors"
+      >
+        <div className="flex items-center justify-between gap-2 text-[12px]">
+          <span className="font-medium text-[var(--zapp-text-primary)] tabular-nums">
+            {planLabel}
             <span aria-hidden="true" className="mx-1.5 text-[var(--zapp-text-muted)]">·</span>
-            <span>{remaining.toLocaleString()} credits</span>
-          </p>
-          <button
-            type="button"
-            onClick={() => {
-              onSelectSection('billing');
-              onCloseMobile();
-            }}
-            className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-lg bg-[#1F6FFF] hover:bg-[#145ce0] px-2.5 py-1 text-[12px] font-semibold text-white active:scale-95 transition-all"
-          >
-            <Sparkles className="h-3 w-3" />
-            <span>{user.plan_tier === 'pro' ? 'Manage' : 'Upgrade'}</span>
-          </button>
+            <span className="text-[var(--zapp-text-secondary)]">{remaining.toLocaleString()} credits</span>
+          </span>
+          <span className="font-semibold text-[#1F6FFF]">
+            {user.plan_tier === 'pro' ? 'Manage' : 'Upgrade'}
+          </span>
         </div>
-
-        {/* Credits Progress Bar */}
         <div
           role="progressbar"
           aria-label="Remaining credits"
           aria-valuenow={remainingPercent}
           aria-valuemin={0}
           aria-valuemax={100}
-          className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800"
+          className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800"
         >
           <div
             className={`h-full rounded-full transition-all duration-200 ${barColor}`}
             style={{ width: `${remainingPercent}%` }}
           />
         </div>
-      </div>
+      </button>
 
-      {/* User Row + Logout */}
-      <div className="flex items-center justify-between gap-2">
+      {/* Account Row + Settings + Logout */}
+      <div className="flex items-center gap-1">
         <button
           type="button"
           onClick={() => {
             onSelectSection('settings');
             onCloseMobile();
           }}
-          className="flex min-h-[44px] flex-1 items-center gap-2.5 min-w-0 rounded-xl px-1.5 text-left hover:bg-[var(--zapp-bg-elevated)] transition-colors"
+          className="flex min-h-[44px] flex-1 items-center gap-2.5 min-w-0 rounded-xl px-2 text-left hover:bg-[var(--zapp-bg-elevated)] transition-colors"
         >
-          <div className="h-9 w-9 rounded-xl bg-[#1F6FFF] text-white flex items-center justify-center text-xs font-semibold shrink-0">
+          <div className="h-8 w-8 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 flex items-center justify-center text-[11px] font-semibold shrink-0">
             {initials || 'ZA'}
           </div>
           <div className="min-w-0 flex-1">
-            <p className="text-[14px] font-medium text-[var(--zapp-text-primary)] truncate">
+            <p className="text-[13px] font-medium text-[var(--zapp-text-primary)] truncate">
               {user.full_name}
             </p>
-            <p className="text-[12px] text-[var(--zapp-text-secondary)] truncate">
-              Account settings
+            <p className="text-[11px] text-[var(--zapp-text-muted)] truncate">
+              {user.role === 'admin' ? 'Owner / Admin' : user.email}
             </p>
           </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onSelectSection('settings');
+            onCloseMobile();
+          }}
+          title="Settings"
+          aria-label="Settings"
+          className="h-10 w-10 inline-flex items-center justify-center rounded-xl text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)] transition-colors shrink-0"
+        >
+          <Settings className="h-4 w-4" />
         </button>
 
         <button
@@ -117,7 +127,7 @@ export function SidebarFooter({
           onClick={() => void onLogout()}
           title="Sign out"
           aria-label="Sign out"
-          className="h-11 w-11 inline-flex items-center justify-center rounded-xl text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)] active:scale-95 transition-all shrink-0"
+          className="h-10 w-10 inline-flex items-center justify-center rounded-xl text-[var(--zapp-text-secondary)] hover:bg-[var(--zapp-bg-elevated)] hover:text-[var(--zapp-text-primary)] transition-colors shrink-0"
         >
           <LogOut className="h-4 w-4" />
         </button>

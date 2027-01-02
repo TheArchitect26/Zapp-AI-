@@ -7,6 +7,7 @@ const config: CapacitorConfig = {
   appId: 'za.co.zappops.app',
   appName: 'Zapp AI',
   webDir: 'dist',
+  backgroundColor: '#09090B',
   server: {
     url: serverUrl,
     cleartext: serverUrl.startsWith('http://'),
@@ -22,6 +23,8 @@ const config: CapacitorConfig = {
   android: {
     allowMixedContent: false,
     backgroundColor: '#09090B',
+    zoomEnabled: false,
+    initialFocus: true,
   },
 };
 

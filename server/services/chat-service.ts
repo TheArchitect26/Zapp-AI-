@@ -29,6 +29,11 @@ import type { OrchestrationMode, OrchestrationRunSnapshot } from '../../shared/o
 import { getWorkspaceByIdForUser } from '../agents/registry.ts';
 import { attachMessageToOrchestrationRun, runMultiAgentOrchestration } from '../agents/orchestrator.ts';
 import { checkAndConsumeDailyQuota } from './beta-control.ts';
+import {
+  analyzeResponseUIPlan,
+  buildCentralResponseUIEnvelope,
+  type ResponseUIEnvelope,
+} from '../intelligence/response-ui-engine.ts';
 
 export interface ExecuteChatInput {
   user: SafeUser;
@@ -41,6 +46,7 @@ export interface ExecuteChatInput {
   attachmentIds?: string[];
   webResearch?: boolean;
   regenerate?: boolean;
+  editMessageId?: string;
   voiceMode?: boolean;
   voiceId?: string;
   modelId?: string;
@@ -177,8 +183,41 @@ function prepareChatExecution(input: ExecuteChatInput) {
     ? input.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 6)
     : [];
   let regenTargetAssistantId: string | null = null;
+  let editTargetRow: { rowid: number; id: string; attachments_json: string | null } | null = null;
+  let editTrailingCount = 0;
 
-  if (input.regenerate && conversationId) {
+  if (input.editMessageId) {
+    if (!conversationId) {
+      throw new ChatRequestError('Conversation ID is required when editing a message.', 400, 'CONVERSATION_REQUIRED');
+    }
+    if (!userMessageText) {
+      throw new ChatRequestError('Edited message cannot be empty.', 400, 'EMPTY_MESSAGE');
+    }
+    const target = db
+      .prepare(
+        `SELECT rowid, id, attachments_json FROM messages WHERE id = ? AND conversation_id = ? AND user_id = ? AND role = 'user'`
+      )
+      .get(input.editMessageId, conversationId, user.id) as
+      | { rowid: number; id: string; attachments_json: string | null }
+      | undefined;
+
+    if (!target) {
+      throw new ChatRequestError('Message not found for editing.', 404, 'EDIT_MESSAGE_NOT_FOUND');
+    }
+    editTargetRow = target;
+    if (attachmentIds.length === 0 && target.attachments_json) {
+      try {
+        const parsedAtt = JSON.parse(target.attachments_json) as Array<{ id: string }>;
+        attachmentIds = parsedAtt.map((a) => a.id).filter(Boolean);
+      } catch {
+        // ignore malformed attachment metadata
+      }
+    }
+    const trailingRow = db
+      .prepare(`SELECT COUNT(*) as cnt FROM messages WHERE conversation_id = ? AND user_id = ? AND rowid >= ?`)
+      .get(conversationId, user.id, target.rowid) as { cnt: number };
+    editTrailingCount = Number(trailingRow?.cnt || 0);
+  } else if (input.regenerate && conversationId) {
     const lastMessages = db
       .prepare(`SELECT id, role, content, attachments_json FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 2`)
       .all(conversationId, user.id) as Array<{ id: string; role: string; content: string; attachments_json: string | null }>;
@@ -221,8 +260,13 @@ function prepareChatExecution(input: ExecuteChatInput) {
       ? explicitWebResearch
       : Boolean(existingConv?.research_enabled) || presetId === 'zapp-research');
 
-  const trimLastHistoryCount =
-    input.regenerate && regenTargetAssistantId ? 2 : input.regenerate ? 1 : 0;
+  const trimLastHistoryCount = editTargetRow
+    ? editTrailingCount
+    : input.regenerate && regenTargetAssistantId
+    ? 2
+    : input.regenerate
+    ? 1
+    : 0;
 
   const assembled = assembleConversationContext({
     userId: user.id,
@@ -351,7 +395,19 @@ function prepareChatExecution(input: ExecuteChatInput) {
       );
     }
 
-    if (input.regenerate) {
+    if (editTargetRow) {
+      db.prepare(`DELETE FROM messages WHERE conversation_id = ? AND user_id = ? AND rowid > ?`).run(
+        conversationId,
+        user.id,
+        editTargetRow.rowid
+      );
+      db.prepare(`UPDATE messages SET content = ?, created_at = ? WHERE id = ? AND user_id = ?`).run(
+        promptForModel,
+        now,
+        editTargetRow.id,
+        user.id
+      );
+    } else if (input.regenerate) {
       if (regenTargetAssistantId) {
         db.prepare(`DELETE FROM messages WHERE id = ? AND user_id = ?`).run(regenTargetAssistantId, user.id);
       }
@@ -415,6 +471,14 @@ function prepareChatExecution(input: ExecuteChatInput) {
     ? `${assembled.systemInstruction}\n${trackerPromptBlock}`
     : assembled.systemInstruction;
 
+  const isCodingTool = Boolean(
+    activeTool && /\b(code|debug|refactor|typescript|javascript|python|sql|developer|software)\b/i.test(`${activeTool.name} ${activeTool.category} ${activeTool.systemPrompt}`)
+  );
+  const responseUiPlan = analyzeResponseUIPlan(promptForModel, {
+    hasWebSearch: webResearchRequested,
+    isCodingTool,
+  });
+
   return {
     conversationId,
     activeWorkspace,
@@ -431,6 +495,8 @@ function prepareChatExecution(input: ExecuteChatInput) {
     hasBinaryDocument,
     webResearchRequested,
     activeTool,
+    isCodingTool,
+    responseUiPlan,
     promptCompliance,
     trackerCommand,
     activeTasks,
@@ -501,7 +567,16 @@ export async function executeStreamingChatTurn(
       googleWorkspaceToken: input.googleWorkspaceToken,
       signal: abortController.signal,
       onOrchestrationEvent: (event, payload) => sendEvent(event, payload),
-      onMeta: (meta) => sendEvent('meta', { ...meta, complianceTriggers: prep.promptCompliance }),
+      onMeta: (meta) =>
+        sendEvent('meta', {
+          ...meta,
+          complianceTriggers: prep.promptCompliance,
+          responseUiPlan: {
+            category: prep.responseUiPlan.category,
+            layoutMode: prep.responseUiPlan.layoutMode,
+            suppressVisuals: prep.responseUiPlan.suppressVisuals,
+          },
+        }),
       onChunk: (text) => {
         accumulatedOutput += text;
         sendEvent('delta', { text });
@@ -516,11 +591,18 @@ export async function executeStreamingChatTurn(
     const assistantMsgId = crypto.randomUUID();
     const savedAt = new Date().toISOString();
     const finalCompliance: ComplianceReminder[] = [];
+    const responseUi = buildCentralResponseUIEnvelope({
+      userMessage: prep.promptForModel,
+      rawText: orchResult.fullText,
+      hasWebSearch: orchResult.searchExecuted,
+      isCodingTool: prep.isCodingTool,
+      isStreaming: false,
+    });
 
     if (orchResult.fullText.trim().length > 0) {
       db.prepare(`
-        INSERT INTO messages (id, conversation_id, user_id, role, content, knowledge_mode, compliance_triggers_json, model_used, provider_used, citations_json, prompt_tokens, completion_tokens, latency_ms, orchestration_run_id, created_at)
-        VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (id, conversation_id, user_id, role, content, knowledge_mode, compliance_triggers_json, model_used, provider_used, citations_json, prompt_tokens, completion_tokens, latency_ms, orchestration_run_id, response_ui_json, created_at)
+        VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         assistantMsgId,
         prep.conversationId,
@@ -535,6 +617,7 @@ export async function executeStreamingChatTurn(
         orchResult.completionTokens,
         orchResult.latencyMs,
         orchResult.runId,
+        JSON.stringify(responseUi),
         savedAt
       );
       attachMessageToOrchestrationRun(orchResult.runId, input.user.id, assistantMsgId);
@@ -588,6 +671,7 @@ export async function executeStreamingChatTurn(
       latencyMs: orchResult.latencyMs,
       orchestrationRunId: orchResult.runId,
       orchestrationRun: orchResult.snapshot,
+      response_ui: responseUi,
       creditsCharged: settled.chargedCredits,
       credits: settled.summary,
     });
@@ -662,6 +746,7 @@ export async function executeGenerateChatTurn(input: ExecuteChatInput): Promise<
   latencyMs: number;
   orchestrationRunId?: string;
   orchestrationRun?: OrchestrationRunSnapshot;
+  response_ui?: ResponseUIEnvelope;
   creditsCharged: number;
   credits: ReturnType<typeof getUserCreditSummary>;
 }> {
@@ -695,11 +780,18 @@ export async function executeGenerateChatTurn(input: ExecuteChatInput): Promise<
     const assistantMsgId = crypto.randomUUID();
     const savedAt = new Date().toISOString();
     const finalCompliance: ComplianceReminder[] = [];
+    const responseUi = buildCentralResponseUIEnvelope({
+      userMessage: prep.promptForModel,
+      rawText: result.fullText,
+      hasWebSearch: result.searchExecuted,
+      isCodingTool: prep.isCodingTool,
+      isStreaming: false,
+    });
 
     if (result.fullText.trim().length > 0) {
       db.prepare(`
-        INSERT INTO messages (id, conversation_id, user_id, role, content, knowledge_mode, compliance_triggers_json, model_used, provider_used, citations_json, prompt_tokens, completion_tokens, latency_ms, orchestration_run_id, created_at)
-        VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (id, conversation_id, user_id, role, content, knowledge_mode, compliance_triggers_json, model_used, provider_used, citations_json, prompt_tokens, completion_tokens, latency_ms, orchestration_run_id, response_ui_json, created_at)
+        VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         assistantMsgId,
         prep.conversationId,
@@ -714,6 +806,7 @@ export async function executeGenerateChatTurn(input: ExecuteChatInput): Promise<
         result.completionTokens,
         result.latencyMs,
         result.runId,
+        JSON.stringify(responseUi),
         savedAt
       );
       attachMessageToOrchestrationRun(result.runId, input.user.id, assistantMsgId);
@@ -763,6 +856,7 @@ export async function executeGenerateChatTurn(input: ExecuteChatInput): Promise<
       latencyMs: result.latencyMs,
       orchestrationRunId: result.runId,
       orchestrationRun: result.snapshot,
+      response_ui: responseUi,
       creditsCharged: settled.chargedCredits,
       credits: settled.summary,
     };

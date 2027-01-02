@@ -1188,6 +1188,7 @@ function initDatabaseInner(): void {
   safeAddColumn('messages', 'knowledge_mode', "TEXT NOT NULL DEFAULT 'baseline_knowledge'");
   safeAddColumn('messages', 'compliance_triggers_json', 'TEXT');
   safeAddColumn('messages', 'orchestration_run_id', 'TEXT');
+  safeAddColumn('messages', 'response_ui_json', 'TEXT');
 
   safeAddColumn('agent_definitions', 'allowed_tool_ids_json', "TEXT NOT NULL DEFAULT '[]'");
   safeAddColumn('user_persona_profiles', 'structured_profile_json', 'TEXT');

@@ -40,7 +40,8 @@ export const anthropicProvider: AIProviderAdapter = {
   },
 
   async healthCheck(provider: ProviderConfig): Promise<ProviderHealthCheckResult> {
-    const configured = isProviderKeyConfigured(provider.env_var_name || 'ANTHROPIC_API_KEY');
+    const envVar = provider.env_var_name || 'ANTHROPIC_API_KEY';
+    const configured = isProviderKeyConfigured(envVar);
     const circuitState = getEffectiveCircuitState('anthropic');
     if (!configured || !provider.is_enabled) {
       return {
@@ -49,17 +50,43 @@ export const anthropicProvider: AIProviderAdapter = {
         enabled: Boolean(provider.is_enabled),
         reachable: false,
         circuitState,
-        detail: configured ? 'Disabled by admin configuration.' : 'ANTHROPIC_API_KEY is not configured.',
+        detail: configured ? 'Disabled by admin configuration.' : `${envVar} is not configured.`,
       };
     }
-    return {
-      providerId: 'anthropic',
-      configured,
-      enabled: true,
-      reachable: circuitState !== 'open',
-      circuitState,
-      detail: 'Configured',
-    };
+
+    const startedAt = Date.now();
+    try {
+      const apiKey = (process.env[envVar] || process.env.ANTHROPIC_API_KEY || '').trim();
+      const safeBaseUrl = validateExternalProviderUrl(provider.base_url || 'https://api.anthropic.com/v1');
+      const res = await fetch(`${safeBaseUrl}/models?limit=1`, {
+        method: 'GET',
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      });
+      return {
+        providerId: 'anthropic',
+        configured,
+        enabled: true,
+        reachable: res.ok,
+        circuitState,
+        latencyMs: Date.now() - startedAt,
+        detail: res.ok ? 'Reachable' : `HTTP ${res.status}`,
+      };
+    } catch (err) {
+      return {
+        providerId: 'anthropic',
+        configured,
+        enabled: true,
+        reachable: false,
+        circuitState,
+        latencyMs: Date.now() - startedAt,
+        detail: sanitizeErrorMessage(err),
+      };
+    }
   },
 
   async generate(request: NormalizedChatRequest): Promise<ProviderGenerateResult> {
